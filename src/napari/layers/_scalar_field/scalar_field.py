@@ -53,16 +53,39 @@ __all__ = ('ScalarFieldBase',)
 
 _logger = logging.getLogger(__name__)
 
-#: Lower bound for the per-axis extent of 3D sub-volume tiles, so extreme
-#: zooms do not thrash on tiny slices.
-_MIN_TILE_EXTENT_3D = 32
-
 #: 3D sub-volume tile extents are rounded up to a multiple of this, so
 #: consecutive camera poses produce tiles with repeating shapes. The
 #: viewport-derived extent otherwise jitters by a few voxels per pose,
 #: and every new texture shape costs a GPU (re)allocation — a pipeline
 #: synchronization on slow drivers — and defeats texture reuse/pooling.
 _TILE_EXTENT_QUANTUM_3D = 32
+
+
+def _anisotropic_tile_extent_3d(
+    shape: np.ndarray,
+    max_bytes: int,
+    itemsize: int,
+    gl_max: int | None,
+) -> np.ndarray:
+    """Largest water-filled tile that preserves already-small axes."""
+    limited = np.asarray(shape, dtype=np.int64)
+    if gl_max is not None:
+        limited = np.minimum(limited, int(gl_max))
+    max_elements = max(int(max_bytes) // max(int(itemsize), 1), 1)
+    if int(np.prod(limited, dtype=np.int64)) <= max_elements:
+        return np.maximum(limited, 1)
+
+    low, high = 1, int(np.max(limited))
+    best = np.ones_like(limited)
+    while low <= high:
+        cap = (low + high) // 2
+        candidate = np.minimum(limited, cap)
+        if int(np.prod(candidate, dtype=np.int64)) <= max_elements:
+            best = candidate
+            low = cap + 1
+        else:
+            high = cap - 1
+    return np.maximum(best, 1)
 
 
 def _make_level_materializer(
@@ -728,22 +751,15 @@ class ScalarFieldBase(Layer, ABC):
         # (e.g. Z=42, Y=304, X=657) shows more of the volume.
         tile_bytes = self._tile_max_bytes_3d
         if tile_bytes is not None:
-            itemsize = max(int(self.dtype.itemsize), 1)
-            max_elements = max(tile_bytes // itemsize, 1)
+            # Vispy promotes scalar non-uint8 volume data to float32.
+            itemsize = 1 if self.dtype == np.uint8 else 4
             gl_max = gl_max_3d if gl_max_3d is not None else extent_cap
-            tile_extent = np.minimum(shape_at_level, gl_max).astype(np.int64)
-            for _ in range(len(tile_extent)):
-                vol = int(np.prod(tile_extent))
-                if vol <= max_elements:
-                    break
-                over = np.where(tile_extent > _MIN_TILE_EXTENT_3D)[0]
-                if len(over) == 0:
-                    break
-                ratio = (max_elements / vol) ** (1.0 / len(over))
-                for ax in over:
-                    tile_extent[ax] = max(
-                        int(tile_extent[ax] * ratio), _MIN_TILE_EXTENT_3D
-                    )
+            tile_extent = _anisotropic_tile_extent_3d(
+                shape_at_level,
+                tile_bytes,
+                itemsize,
+                gl_max,
+            )
         else:
             tile_extent = np.minimum(shape_at_level, extent_cap)
         if data_bbox_int is not None and np.all(np.isfinite(data_bbox_int)):

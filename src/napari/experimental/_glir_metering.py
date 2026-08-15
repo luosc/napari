@@ -162,17 +162,86 @@ def _notify_drained() -> None:
     _drain_callbacks[:] = alive
 
 
-def pending_upload_bytes() -> int:
-    """Total bytes of carried (not yet executed) texture uploads.
+def pending_upload_bytes(texture_ids=None) -> int:
+    """Bytes of carried (not yet executed) texture uploads.
 
     Lets callers couple behavior to the upload backlog — e.g. keep the
     interactive render LOD degraded until a level switch's full-tile
     upload has fully drained into the GPU.
+
+    Parameters
+    ----------
+    texture_ids : Iterable[int], optional
+        Restrict the count to these GLIR texture ids.  With no ids, return
+        the global backlog for diagnostics and render-quality pacing.
     """
+    ids = None if texture_ids is None else {int(value) for value in texture_ids}
     return sum(
-        sum(c[3].nbytes for c in state.carry if c[0] == 'DATA')
+        sum(
+            c[3].nbytes
+            for c in state.carry
+            if c[0] == 'DATA' and (ids is None or c[1] in ids)
+        )
         for state in _states.values()
     )
+
+
+def discard_pending_uploads(glir_queue, texture_ids) -> tuple[int, int]:
+    """Discard queued texture uploads superseded by newer content.
+
+    Parameters
+    ----------
+    glir_queue : vispy.gloo.glir.GlirQueue
+        Queue shared by the textures being superseded.  Commands may still
+        be waiting here if no draw has flushed them into a parser yet.
+    texture_ids : Iterable[int]
+        GLIR texture ids whose pending ``DATA`` commands are obsolete.
+
+    Returns
+    -------
+    command_count : int
+        Number of discarded ``DATA`` commands.
+    byte_count : int
+        Total payload bytes released from the pre-flush queues and parser
+        carries.
+
+    Notes
+    -----
+    This intentionally removes only ``DATA``.  Object lifetime, allocation,
+    wrapping and interpolation commands retain their normal GLIR ordering.
+    Callers must use this only when a later full rewrite will make every
+    discarded pixel obsolete, or when the texture is being retired without
+    becoming visible.
+    """
+    ids = {int(texture_id) for texture_id in texture_ids}
+    if not ids:
+        return 0, 0
+
+    command_count = 0
+    byte_count = 0
+
+    def keep(command) -> bool:
+        nonlocal command_count, byte_count
+        if command[0] != 'DATA' or command[1] not in ids:
+            return True
+        command_count += 1
+        byte_count += int(getattr(command[3], 'nbytes', 0))
+        return False
+
+    # Uploads already seen by the metered parser live in its carry.
+    # Materialize the weak-dictionary values before mutating them.
+    for state in list(_states.values()):
+        state.carry = [command for command in state.carry if keep(command)]
+
+    # Uploads staged since the last draw have not reached a parser yet.
+    # All textures in a double-buffer pair are associated with one shared
+    # queue, so filtering that queue covers the pair and its pooled textures.
+    shared = getattr(glir_queue, '_shared', None)
+    commands = getattr(shared, '_commands', None)
+    if commands is not None:
+        commands[:] = [command for command in commands if keep(command)]
+
+    return command_count, byte_count
 
 
 def hold_uploads_until(deadline: float) -> None:

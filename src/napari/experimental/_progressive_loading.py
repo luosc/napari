@@ -88,6 +88,9 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+_LEVEL_SWITCH_OWNER_ATTR = '_napari_progressive_level_switch_owner'
+_UPLOAD_BACKPRESSURE_ATTR = '_napari_progressive_upload_backpressure'
+
 #: Maximum size of the always-resident coarsest level, in bytes.
 DEFAULT_RESIDENT_MAX_BYTES = 256 * 1024**2
 #: Maximum size of a single level's resident interval, in bytes.
@@ -421,18 +424,27 @@ def _anisotropic_tile_extent(
     if gl_max is not None:
         tile = np.minimum(tile, gl_max)
     max_elements = max(max_bytes // max(itemsize, 1), 1)
-    for _ in range(len(shape)):
-        vol = int(np.prod(tile))
-        if vol <= max_elements:
-            break
-        over = np.where(tile > 1)[0]
-        if len(over) == 0:
-            break
-        # shrink the largest axis proportionally
-        ratio = (max_elements / vol) ** (1.0 / len(over))
-        for ax in over:
-            tile[ax] = max(int(tile[ax] * ratio), 1)
-    return np.maximum(tile, 1)
+    if int(np.prod(tile, dtype=np.int64)) <= max_elements:
+        return np.maximum(tile, 1)
+
+    # Water-fill the large axes: find the largest shared cap such that
+    # product(min(shape, cap)) fits.  This keeps genuinely small axes
+    # whole (for 0813c, Z=109) and spends the remaining budget on XY.
+    # The previous proportional shrink reduced Z together with XY, so
+    # automatic level selection rejected a tile that the anisotropic
+    # renderer could in fact cover and switched resolution about 2-4x
+    # too late.
+    low, high = 1, int(np.max(tile))
+    best = np.ones_like(tile)
+    while low <= high:
+        cap = (low + high) // 2
+        candidate = np.minimum(tile, cap)
+        if int(np.prod(candidate, dtype=np.int64)) <= max_elements:
+            best = candidate
+            low = cap + 1
+        else:
+            high = cap - 1
+    return np.maximum(best, 1)
 
 
 # ---------- background fetching ----------
@@ -762,6 +774,12 @@ class ProgressiveLoader:
         # by the debounced _check once interaction settles
         self._hold_until = 0.0
         self._hold_s = max(0.15, 1.5 * debounce_ms / 1000.0)
+        # A large 3D level switch can synchronously prepare several GiB of
+        # interval data before Qt can process the next wheel event. Require a
+        # longer quiet period than the ordinary fetch debounce so a gesture
+        # selects one final level instead of committing an intermediate one.
+        self._level_switch_quiet_s = max(0.5, 4 * debounce_ms / 1000.0)
+        self._level_switch_quiet_until = 0.0
         self._held_batches: list[tuple] = []
         self._last_step_change_time = 0.0
         self._step_change_min_interval = 0.2
@@ -769,6 +787,13 @@ class ProgressiveLoader:
         # Level we set through layer._locked_data_level for 3D auto mode
         # (None when we are not driving the level).
         self._auto_locked: int | None = None
+        # Auto-level requests are serialized across the viewer. A request
+        # arriving while another large 3D texture is still staging only
+        # replaces this latest-wins target; it never starts another upload.
+        self._pending_auto_level: int | None = None
+        self._level_switch_claimed = False
+        self._level_switch_staged = False
+        self._upload_held_batches: list[tuple] = []
         # True while the user has pinned an explicit level in the
         # resolution selector; suspends 3D auto level selection.
         self._user_locked = layer.locked_data_level is not None
@@ -824,6 +849,10 @@ class ProgressiveLoader:
         self._debounce_timer.setSingleShot(True)
         self._debounce_timer.setInterval(debounce_ms)
         self._debounce_timer.timeout.connect(self._check)
+        self._level_retry_timer = QTimer()
+        self._level_retry_timer.setSingleShot(True)
+        self._level_retry_timer.setInterval(0)
+        self._level_retry_timer.timeout.connect(self._check)
 
         def _debounced_check(event=None):
             self._debounce_timer.start()
@@ -848,6 +877,10 @@ class ProgressiveLoader:
             # (3D auto mode bypasses the setter), so it reliably tells us
             # whether the user has pinned a level
             (layer.events.locked_data_level, self._on_user_locked_change),
+            # Stop hidden layers immediately: their unbound back-buffer
+            # uploads cannot improve the canvas and otherwise compete with
+            # visible layers for the global per-frame GLIR budget.
+            (layer.events.visible, self._on_visibility_change),
             (layer.events.visible, self._debounced_check),
             # set_data fires after every (re-)slice, including the ones
             # napari runs when the data level or corners change; _check is
@@ -891,21 +924,27 @@ class ProgressiveLoader:
         try:
             from napari._vispy.utils.gl import get_max_texture_sizes
 
-            max_2d, _ = get_max_texture_sizes()
+            max_2d, max_3d = get_max_texture_sizes()
         except Exception:  # noqa: BLE001
             max_2d = None
+            max_3d = None
         self._gl_max_texture_size_2d = max_2d
+        self._gl_max_texture_size_3d = max_3d
 
         # Enable 3D sub-volume tiles: locking (or auto-selecting) a level
         # larger than this extent renders a view-centered tile of at most
         # this size, so even the finest levels of huge volumes are usable
         # in 3D. Bounded by the memory budget and the GL 3D texture limit.
+        self._tile_max_bytes_3d = min(
+            interval_max_bytes,
+            tile_max_bytes_3d,
+        )
         self._tile_extent_3d = _tile_extent_3d_for(
             data.dtype,
-            min(interval_max_bytes, tile_max_bytes_3d),
+            self._tile_max_bytes_3d,
         )
         layer._max_tile_extent_3d = self._tile_extent_3d
-        layer._tile_max_bytes_3d = min(interval_max_bytes, tile_max_bytes_3d)
+        layer._tile_max_bytes_3d = self._tile_max_bytes_3d
         layer._interval_max_bytes_3d = interval_max_bytes
 
         layer._render_margin_2d = 2.0
@@ -947,6 +986,146 @@ class ProgressiveLoader:
             with contextlib.suppress(Exception):
                 overlay.close()
 
+    def diagnostic_snapshot(self) -> dict[str, object]:
+        """Return JSON-compatible state for debugging progressive loading.
+
+        This method is intentionally read-only. It exposes the camera input,
+        computed 3D target, actual layer level, fetch progress, and texture
+        state needed to distinguish level-selection failures from fetch or
+        rendering failures without enabling noisy logging in hot paths.
+        """
+        if self._closed or self._viewer is None or self._layer is None:
+            return {'closed': True}
+
+        viewer = self._viewer
+        layer = self._layer
+        displayed = list(layer._slice_input.displayed)
+        level = int(layer.data_level)
+
+        snapshot: dict[str, object] = {
+            'closed': False,
+            'layer': str(layer.name),
+            'visible': bool(layer.visible),
+            'ndisplay': int(viewer.dims.ndisplay),
+            'displayed_axes': [int(axis) for axis in displayed],
+            'camera_zoom': float(viewer.scene.camera.zoom),
+            'camera_center': np.asarray(viewer.scene.camera.center).tolist(),
+            'camera_angles': np.asarray(viewer.scene.camera.angles).tolist(),
+            'canvas_size': [int(size) for size in viewer.canvas.size],
+            'layer_scale': np.asarray(layer.scale).tolist(),
+            'scale_factors': [
+                [float(value) for value in factors]
+                for factors in self._data._scale_factors
+            ],
+            'data_level': level,
+            'locked_data_level': (
+                None
+                if layer.locked_data_level is None
+                else int(layer.locked_data_level)
+            ),
+            'auto_locked': (
+                None if self._auto_locked is None else int(self._auto_locked)
+            ),
+            'pending_auto_level': (
+                None
+                if self._pending_auto_level is None
+                else int(self._pending_auto_level)
+            ),
+            'level_switch_claimed': bool(self._level_switch_claimed),
+            'level_switch_staged': bool(self._level_switch_staged),
+            'level_switch_shape_ready': self._level_switch_shape_ready(),
+            'level_switch_serialized': self._serialize_level_switches(),
+            'upload_backpressure': self._upload_backpressure_active(),
+            'upload_held_batches': len(self._upload_held_batches),
+            'level_switch_quiet_remaining_s': max(
+                0.0,
+                self._level_switch_quiet_until - time.monotonic(),
+            ),
+            'user_locked': bool(self._user_locked),
+            'auto_level_3d': bool(self._auto_level_3d),
+            'max_pixel_size_3d': float(self._max_pixel_size_3d),
+            'max_chunks_per_pass': int(self._max_chunks_per_pass),
+            'tile_extent_3d': int(self._tile_extent_3d),
+            'tile_max_bytes_3d': int(self._tile_max_bytes_3d),
+            'interval_max_bytes': int(self._interval_max_bytes),
+            'corner_pixels': np.asarray(layer.corner_pixels).tolist(),
+            'active': (
+                None
+                if self._active is None
+                else [
+                    int(self._active[0]),
+                    [int(value) for value in self._active[1]],
+                    [int(value) for value in self._active[2]],
+                ]
+            ),
+            'stages': [
+                {'level': int(stage_level), 'chunks': len(queue)}
+                for stage_level, queue in self._stages
+            ],
+            'stage_index': int(self._stage_index),
+            'chunks_done': int(self._chunks_done),
+            'chunks_total': int(self._chunks_total),
+            'fetch_worker_active': self._worker is not None,
+            'resident_worker_active': self._resident_worker is not None,
+            'holding': bool(self._holding),
+            'held_batches': len(self._held_batches),
+            'texture_patches': int(self._texture_patches),
+        }
+
+        with contextlib.suppress(Exception):
+            snapshot['computed_target_level_3d'] = (
+                int(self._zoom_target_level_3d())
+                if viewer.dims.ndisplay == 3
+                else None
+            )
+        with contextlib.suppress(Exception):
+            bbox = self._camera_bbox_level0(displayed)
+            snapshot['camera_bbox_level0'] = (
+                None if bbox is None else np.asarray(bbox).tolist()
+            )
+        with contextlib.suppress(Exception):
+            interval = self._level_interval(level)
+            snapshot['level_interval'] = [
+                np.asarray(bound, dtype=np.int64).tolist()
+                for bound in interval
+            ]
+        with contextlib.suppress(Exception):
+            snapshot['level_tile_extent_3d'] = self._level_tile_extent_3d(
+                level,
+                displayed,
+            ).tolist()
+        with contextlib.suppress(Exception):
+            resident_interval = self._data[self._resident_level].interval
+            snapshot['resident_interval'] = (
+                None
+                if resident_interval is None
+                else [list(bound) for bound in resident_interval]
+            )
+        with contextlib.suppress(Exception):
+            snapshot['loaded_chunks'] = len(self._data[level].loaded_chunks)
+        with contextlib.suppress(Exception):
+            snapshot['upload_backlog_bytes'] = int(
+                self._upload_backlog_bytes(),
+            )
+        with contextlib.suppress(Exception):
+            dbuf = self._dbuf
+            snapshot['discarded_upload_commands'] = (
+                0 if dbuf is None else int(dbuf._discarded_upload_commands)
+            )
+            snapshot['discarded_upload_bytes'] = (
+                0 if dbuf is None else int(dbuf._discarded_upload_bytes)
+            )
+        with contextlib.suppress(Exception):
+            node = self._get_display_node()
+            texture = None if node is None else getattr(node, '_texture', None)
+            texture_shape = getattr(texture, 'shape', None)
+            snapshot['texture_shape'] = (
+                None
+                if texture_shape is None
+                else [int(size) for size in texture_shape]
+            )
+        return snapshot
+
     def close(self) -> None:
         """Disconnect from the viewer and stop all background fetching."""
         if self._closed:
@@ -959,6 +1138,8 @@ class ProgressiveLoader:
             self._debounced_check.cancel()
         with contextlib.suppress(Exception):
             self._debounce_timer.timeout.disconnect(self._check)
+        with contextlib.suppress(Exception):
+            self._level_retry_timer.timeout.disconnect(self._check)
         self._release_auto_level()
         self._cancel_active()
         from napari.experimental import _glir_metering
@@ -972,6 +1153,7 @@ class ProgressiveLoader:
         if self._resident_limiter is not None:
             self._resident_limiter.cancel()
             self._resident_limiter = None
+        self._upload_held_batches.clear()
         if self._resident_worker is not None:
             self._resident_worker.quit()
             self._resident_worker = None
@@ -1005,6 +1187,8 @@ class ProgressiveLoader:
             )
         with contextlib.suppress(Exception):
             self._debounce_timer.stop()
+        with contextlib.suppress(Exception):
+            self._level_retry_timer.stop()
         self._restore_slicing()
         self._data = []
         self._viewer = None  # type: ignore[assignment]
@@ -1197,6 +1381,8 @@ class ProgressiveLoader:
         elif locked != self._auto_locked:
             self._user_locked = True
             self._auto_locked = None
+            self._pending_auto_level = None
+            self._release_level_switch()
         # else: an echo of the level auto mode set; keep auto mode active.
 
     def _zoom_target_level_3d(self) -> int:
@@ -1251,7 +1437,8 @@ class ProgressiveLoader:
                 np.asarray(vdata.shape, dtype=np.int64),
                 displayed,
             )
-            extent = np.minimum(level_extent, self._tile_extent_3d)
+            tile_extent = self._level_tile_extent_3d(level, displayed)
+            extent = np.minimum(level_extent, tile_extent)
             if bbox is not None:
                 downsample = np.take(
                     np.asarray(self._data._scale_factors[level]),
@@ -1264,7 +1451,7 @@ class ProgressiveLoader:
                     np.maximum(view_extent, 1),
                     level_extent,
                 )
-                if np.any(visible > self._tile_extent_3d):
+                if np.any(visible > tile_extent):
                     # the tile cap cannot cover the canvas at this
                     # level: a finer-but-partial tile reads as the
                     # volume shrinking while you zoom in — coverage
@@ -1296,6 +1483,26 @@ class ProgressiveLoader:
             ):
                 return level
         return n_levels - 1
+
+    def _level_tile_extent_3d(
+        self,
+        level: int,
+        displayed: list[int] | tuple[int, ...],
+    ) -> np.ndarray:
+        """Actual anisotropic GPU tile capacity for one pyramid level."""
+        vdata = self._data[level]
+        shape = np.take(
+            np.asarray(vdata.shape, dtype=np.int64),
+            displayed,
+        )
+        # Vispy promotes scalar non-uint8 volume data to float32 textures.
+        texture_itemsize = 1 if vdata.dtype == np.uint8 else 4
+        return _anisotropic_tile_extent(
+            shape,
+            self._tile_max_bytes_3d,
+            texture_itemsize,
+            self._gl_max_texture_size_3d,
+        )
 
     def _camera_bbox_level0(self, displayed_axes) -> np.ndarray | None:
         """Approximate visible bbox around the camera, in level-0 coords.
@@ -1361,7 +1568,194 @@ class ProgressiveLoader:
                 pass
         return np.stack([center - half_extent, center + half_extent])
 
-    def _apply_auto_level(self) -> None:
+    def _level_switch_owner(self):
+        """Return the live loader holding this viewer's texture gate."""
+        owner_ref = getattr(
+            self._viewer,
+            _LEVEL_SWITCH_OWNER_ATTR,
+            None,
+        )
+        owner = (
+            owner_ref()
+            if isinstance(owner_ref, weakref.ReferenceType)
+            else None
+        )
+        if owner is not None and not owner._closed:
+            return owner
+        with contextlib.suppress(AttributeError):
+            delattr(self._viewer, _LEVEL_SWITCH_OWNER_ATTR)
+        return None
+
+    def _serialize_level_switches(self) -> bool:
+        """Whether this viewer has a canvas capable of draining uploads.
+
+        Hidden/headless viewers never paint, so their GLIR queue cannot
+        drain. Waiting on that queue would deadlock model-only workflows and
+        Napari's non-showing tests. A visible Xpra window keeps painting even
+        when no client is attached and can safely use the gate.
+        """
+        try:
+            return bool(self._viewer.window._qt_window.isVisible())
+        except (AttributeError, RuntimeError):
+            return False
+
+    def _claim_level_switch(self) -> bool:
+        """Claim the viewer-wide single in-flight 3D texture switch."""
+        owner = self._level_switch_owner()
+        if owner is not None and owner is not self:
+            return False
+        setattr(
+            self._viewer,
+            _LEVEL_SWITCH_OWNER_ATTR,
+            weakref.ref(self),
+        )
+        self._level_switch_claimed = True
+        self._level_switch_staged = False
+        # A full texture rewrite must drain without chunk producers adding
+        # patches behind it. Pause every channel sharing this viewer; newly
+        # created pass limiters also observe the live gate in _make_limiter.
+        for loader in _progressive_loaders(self._viewer):
+            for limiter in (loader._limiter, loader._resident_limiter):
+                if limiter is not None:
+                    limiter.pause()
+        from napari.experimental import _glir_metering
+
+        _glir_metering.add_drain_callback(self._on_uploads_drained)
+        return True
+
+    def _release_level_switch(self) -> None:
+        """Release the texture gate and wake loaders with newer targets."""
+        if not self._level_switch_claimed:
+            return
+        self._level_switch_claimed = False
+        self._level_switch_staged = False
+        viewer = self._viewer
+        if viewer is None:
+            return
+        if self._level_switch_owner() is self:
+            with contextlib.suppress(AttributeError):
+                delattr(viewer, _LEVEL_SWITCH_OWNER_ATTR)
+        loaders = list(_progressive_loaders(viewer))
+        pending = [
+            loader
+            for loader in loaders
+            if not loader._closed and loader._pending_auto_level is not None
+        ]
+        for loader in pending:
+            loader._level_retry_timer.start()
+        if pending or self._upload_backpressure_active():
+            return
+        for loader in loaders:
+            if loader._closed or loader._holding:
+                continue
+            for limiter in (loader._limiter, loader._resident_limiter):
+                if limiter is not None:
+                    limiter.resume()
+
+    def _level_switch_busy(self) -> bool:
+        """Whether this layer still has an unpresented texture rewrite."""
+        dbuf = self._dbuf
+        if dbuf is None:
+            return False
+        node = self._get_display_node()
+        if node is None or not dbuf.matches(node):
+            return False
+        if not (dbuf.dirty or dbuf._reshape_pending):
+            return False
+        # A superseding target makes the current partial tile the best
+        # available staged result. Lift the loader veto and present it only
+        # if all of its metered uploads have actually reached the GPU.
+        dbuf.release_presents()
+        with contextlib.suppress(Exception):
+            dbuf.present()
+        return bool(dbuf.dirty or dbuf._reshape_pending)
+
+    def _defer_auto_level(self, target: int) -> bool:
+        """Record only the newest target while a texture switch is busy."""
+        self._pending_auto_level = int(target)
+        self._cancel_active()
+        from napari.experimental import _glir_metering
+
+        _glir_metering.add_drain_callback(self._on_uploads_drained)
+        return False
+
+    def _maybe_release_level_switch(self) -> None:
+        """Open the viewer gate after the staged texture is presented."""
+        if (
+            self._level_switch_claimed
+            and self._level_switch_staged
+            and self._level_switch_shape_ready()
+            and not self._level_switch_busy()
+        ):
+            self._release_level_switch()
+
+    def _level_switch_shape_ready(self) -> bool:
+        """Whether the staged texture has the target 3D interval shape."""
+        dbuf = self._dbuf
+        target = self._auto_locked
+        if dbuf is None or target is None:
+            return True
+        min_coord, max_coord = self._level_interval(target)
+        extent = np.asarray(max_coord) - np.asarray(min_coord)
+        displayed = self._layer._slice_input.displayed
+        expected = tuple(int(extent[axis]) for axis in displayed)
+        return tuple(int(size) for size in dbuf.shape) == expected
+
+    def _upload_backpressure_active(self) -> bool:
+        return bool(
+            self._viewer is not None
+            and getattr(self._viewer, _UPLOAD_BACKPRESSURE_ATTR, False)
+        )
+
+    def _engage_upload_backpressure(self) -> None:
+        """Pause every channel while the shared GLIR carry is too large."""
+        viewer = self._viewer
+        if viewer is None:
+            return
+        setattr(viewer, _UPLOAD_BACKPRESSURE_ATTR, True)
+        from napari.experimental import _glir_metering
+
+        for loader in _progressive_loaders(viewer):
+            for limiter in (loader._limiter, loader._resident_limiter):
+                if limiter is not None:
+                    limiter.pause()
+            _glir_metering.add_drain_callback(loader._on_uploads_drained)
+
+    def _release_upload_backpressure(self) -> None:
+        """Resume producers and replay CPU-side batches after GLIR drains."""
+        viewer = self._viewer
+        if (
+            viewer is None
+            or not self._upload_backpressure_active()
+            or self._upload_backlog_bytes() > 0
+            or self._level_switch_owner() is not None
+            or any(
+                not loader._closed and loader._pending_auto_level is not None
+                for loader in _progressive_loaders(viewer)
+            )
+        ):
+            return
+        with contextlib.suppress(AttributeError):
+            delattr(viewer, _UPLOAD_BACKPRESSURE_ATTR)
+        loaders = list(_progressive_loaders(viewer))
+        for loader in loaders:
+            if loader._closed or loader._holding:
+                continue
+            for limiter in (loader._limiter, loader._resident_limiter):
+                if limiter is not None:
+                    limiter.resume()
+        for loader in loaders:
+            held, loader._upload_held_batches = (
+                loader._upload_held_batches,
+                [],
+            )
+            for generation, vdata, batch in held:
+                QTimer.singleShot(
+                    0,
+                    partial(loader._on_chunks, generation, vdata, batch),
+                )
+
+    def _apply_auto_level(self) -> bool:
         """Drive the layer's data level from zoom while in 3D Auto mode.
 
         Writes ``layer._locked_data_level`` directly (not the public
@@ -1370,10 +1764,12 @@ class ProgressiveLoader:
         """
         layer = self._layer
         if not self._auto_level_3d or self._user_locked:
-            return
+            self._pending_auto_level = None
+            self._release_level_switch()
+            return True
         if self._viewer.dims.ndisplay != 3:
             self._release_auto_level()
-            return
+            return True
         displayed_axes = layer._slice_input.displayed
         camera_bbox = self._camera_bbox_level0(displayed_axes)
         if camera_bbox is None:
@@ -1381,10 +1777,45 @@ class ProgressiveLoader:
             # without a viewport bbox the tile would fall back to the full
             # memory-budget cube, whose synchronous slice can stall the UI
             # for seconds; wait for a valid camera instead
-            return
+            return True
         target = self._zoom_target_level_3d()
-        if target == self._auto_locked and layer._locked_data_level == target:
-            return
+        if (
+            self._auto_locked is None
+            and layer._locked_data_level is None
+            and int(layer.data_level) == target
+        ):
+            # Adopt napari's already-selected startup level without claiming
+            # the texture gate.  A no-op L5 -> L5 assignment emits no
+            # ``set_data`` event, so claiming here would otherwise leave the
+            # viewer-wide gate waiting forever for a staged upload.
+            self._auto_locked = target
+            layer._locked_data_level = target
+            self._pending_auto_level = None
+            return True
+        at_target = (
+            target == self._auto_locked and layer._locked_data_level == target
+        )
+        if at_target and self._pending_auto_level is None:
+            return True
+
+        # Stop the old producer before waiting. This bounds the queue at the
+        # one texture transaction already in flight instead of continuing to
+        # add chunk patches for a level the camera no longer requests.
+        if not at_target:
+            self._cancel_active()
+        serialize = self._serialize_level_switches()
+        if serialize and self._level_switch_busy():
+            return self._defer_auto_level(target)
+        if at_target:
+            self._pending_auto_level = None
+            self._release_level_switch()
+            return True
+        if serialize and not self._claim_level_switch():
+            return self._defer_auto_level(target)
+        if not serialize:
+            self._release_level_switch()
+
+        self._pending_auto_level = None
         self._auto_locked = target
         layer._locked_data_level = target
         layer._data_level = target
@@ -1397,20 +1828,17 @@ class ProgressiveLoader:
             camera_bbox,
             view_dir,
         )
-        # Prepare the new level's interval with a backdrop from the level
-        # that was just displayed BEFORE napari re-slices, so the previous
-        # resolution stays on screen until new chunks replace it.
+        # Prepare the new level's interval cheaply (carry-over + zeros)
+        # BEFORE napari re-slices.  Do not gather the multi-GiB backdrop on
+        # the Qt thread here: the double buffer keeps the previous texture on
+        # screen and ``_prepare_backdrop`` / ``_start_fetch`` schedule the
+        # slabbed backdrop repair on a worker.
         min_coord, max_coord = self._level_interval(target)
         if not np.any(max_coord <= min_coord):
             self._data.set_interval(
                 target,
                 min_coord,
                 max_coord,
-                backdrop_level=self._backdrop_level(
-                    target,
-                    min_coord,
-                    max_coord,
-                ),
             )
         # Attach the double buffer BEFORE the level-switch re-slice: the
         # FIRST switch of a session otherwise goes through vanilla
@@ -1428,9 +1856,12 @@ class ProgressiveLoader:
                     if dbuf is not None:
                         dbuf.hold_presents()
         layer.refresh(extent=False)
+        return True
 
     def _release_auto_level(self) -> None:
         """Give level control back to napari (e.g. on 2D or teardown)."""
+        self._pending_auto_level = None
+        self._release_level_switch()
         layer = self._layer
         if (
             self._auto_locked is not None
@@ -1473,8 +1904,10 @@ class ProgressiveLoader:
         """
         if self._closed or not self._interaction_hold:
             return
+        now = time.monotonic()
+        self._level_switch_quiet_until = now + self._level_switch_quiet_s
         first = not self._holding
-        self._hold_until = time.monotonic() + self._hold_s
+        self._hold_until = now + self._hold_s
         if first:
             for limiter in (self._limiter, self._resident_limiter):
                 if limiter is not None:
@@ -1511,6 +1944,20 @@ class ProgressiveLoader:
         self._cancel_active()
         self._degrade_render_quality()
         self._check()
+
+    def _on_visibility_change(self, event=None) -> None:
+        """Drop staged GPU work as soon as this layer becomes hidden."""
+        if self._closed or self._layer.visible:
+            return
+        self._cancel_active()
+        self._active = None
+        self._pending_auto_level = None
+        self._release_level_switch()
+        dbuf = self._dbuf
+        if dbuf is not None:
+            with contextlib.suppress(Exception):
+                dbuf.close()
+            self._dbuf = None
 
     def _degrade_render_quality(self) -> None:
         """Coarsen the raycast step while frames must stay cheap.
@@ -1558,6 +2005,10 @@ class ProgressiveLoader:
             ):
                 with contextlib.suppress(Exception):
                     self._dbuf.present()
+        self._maybe_release_level_switch()
+        self._release_upload_backpressure()
+        if self._pending_auto_level is not None:
+            self._level_retry_timer.start()
         self._maybe_restore_quality()
 
     def _upload_backlog_bytes(self) -> int:
@@ -1600,9 +2051,13 @@ class ProgressiveLoader:
         # batches buffered during the drag, or a level switch's full
         # tile) has drained — not the instant the pointer stops
         self._maybe_restore_quality()
-        for limiter in (self._limiter, self._resident_limiter):
-            if limiter is not None:
-                limiter.resume()
+        if (
+            self._level_switch_owner() is None
+            and not self._upload_backpressure_active()
+        ):
+            for limiter in (self._limiter, self._resident_limiter):
+                if limiter is not None:
+                    limiter.resume()
         if self._held_batches:
             held, self._held_batches = self._held_batches, []
             for generation, vdata, batch in held:
@@ -1616,12 +2071,34 @@ class ProgressiveLoader:
         """Start a fetch pass if the current view is not fully loaded."""
         if self._closed:
             return
-        self._end_hold()
+        quiet_remaining = self._level_switch_quiet_until - time.monotonic()
+        if (
+            quiet_remaining > 0
+            and self._auto_level_3d
+            and not self._user_locked
+            and self._viewer.dims.ndisplay == 3
+            and self._serialize_level_switches()
+        ):
+            self._level_retry_timer.start(
+                max(int(np.ceil(quiet_remaining * 1000)), 1),
+            )
+            return
         layer = self._layer
         if not layer.visible:
+            self._end_hold()
             self._cancel_active()
             return
-        self._apply_auto_level()
+        auto_level_ready = self._apply_auto_level()
+        # Resolve a changed auto-level before replaying batches accumulated
+        # during the gesture. _apply_auto_level cancels the superseded
+        # generation and clears those batches; replaying them first can stage
+        # a multi-GiB patch and starve Qt before latest-wins takes effect.
+        self._end_hold()
+        if not auto_level_ready:
+            # A previous large 3D texture is still being uploaded. The
+            # latest target was recorded, so do not start another fetch pass
+            # until the upload-drain callback re-enters this check.
+            return
         self._ensure_resident()
         level = int(layer.data_level)
         self._ensure_renderable_corners_3d(level)
@@ -1847,6 +2324,10 @@ class ProgressiveLoader:
         """
         if self._closed or not self._layer.visible:
             return
+        if self._level_switch_claimed:
+            # The vispy layer handler runs before this callback, so the new
+            # level's full texture rewrite has now been staged.
+            self._level_switch_staged = True
         dbuf = self._dbuf
         if dbuf is not None and hasattr(dbuf, 'capture_transform'):
             # napari's vispy layer (connected before this handler) just
@@ -1855,6 +2336,7 @@ class ProgressiveLoader:
             # the still-rendered old tile never draws misplaced. Runs
             # inside the emission — nothing can paint in between.
             dbuf.capture_transform()
+        self._maybe_release_level_switch()
         if self._backdrop_pending:
             return
         level = int(self._layer.data_level)
@@ -2489,7 +2971,11 @@ class ProgressiveLoader:
 
     def _make_limiter(self) -> _FetchRateLimiter:
         limiter = _FetchRateLimiter(self._max_bytes_per_second)
-        if self._holding:
+        if (
+            self._holding
+            or self._level_switch_owner() is not None
+            or self._upload_backpressure_active()
+        ):
             limiter.pause()
         return limiter
 
@@ -2497,6 +2983,7 @@ class ProgressiveLoader:
         self._generation += 1
         self._stages = []
         self._held_batches.clear()  # all stale now
+        self._upload_held_batches.clear()
         if self._limiter is not None:
             # wake workers sleeping on rate pacing so the pass winds
             # down promptly
@@ -2522,14 +3009,28 @@ class ProgressiveLoader:
         block = None
         if isinstance(batch, tuple):
             batch, block = batch
-        self._chunks_done += len(batch)
-        if self._pbar is not None:
-            self._advance_progress(len(batch))
         target = (
             self._active[0]
             if self._active is not None
             else int(self._layer.data_level)
         )
+        if vdata.scale_level == target and self._viewer.dims.ndisplay == 3:
+            from napari.experimental import _glir_metering
+
+            high_water = 4 * _glir_metering.DEFAULT_FRAME_BUDGET_BYTES
+            if (
+                self._upload_backpressure_active()
+                or self._upload_backlog_bytes() >= high_water
+            ):
+                packed = (batch, block) if block is not None else batch
+                self._upload_held_batches.append(
+                    (generation, vdata, packed),
+                )
+                self._engage_upload_backpressure()
+                return
+        self._chunks_done += len(batch)
+        if self._pbar is not None:
+            self._advance_progress(len(batch))
         if vdata.scale_level != target:
             # a coarse-first ladder stage: not rendered directly — fold
             # it into the target level's backdrop instead
@@ -2602,6 +3103,7 @@ class ProgressiveLoader:
             if node is not None and dbuf.matches(node):
                 with contextlib.suppress(Exception):
                     dbuf.present()
+        self._maybe_release_level_switch()
         self._maybe_restore_quality()
 
     def _get_display_node(self, ndisplay: int | None = None):
@@ -2871,6 +3373,7 @@ class ProgressiveLoader:
                     with contextlib.suppress(Exception):
                         self._dbuf.close()
                     self._dbuf = None
+            self._maybe_release_level_switch()
             with contextlib.suppress(RuntimeError):
                 node.update()
         self._maybe_restore_quality()

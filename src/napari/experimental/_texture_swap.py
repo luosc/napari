@@ -172,6 +172,8 @@ class _DoubleBufferedTexture(_TransformHoldMixin):
         self._shape = tuple(self._front.shape[: self._spatial_ndim])
         self._pool: list[tuple] = pool if pool is not None else []
         self._pool_max = DEFAULT_TEXTURE_POOL_SIZE
+        self._discarded_upload_commands = 0
+        self._discarded_upload_bytes = 0
         self._back = self._acquire(
             tuple(self._front.shape),
             getattr(self._front, '_data_dtype', None) or np.float32,
@@ -213,11 +215,20 @@ class _DoubleBufferedTexture(_TransformHoldMixin):
         for i in range(len(self._pool) - 1, -1, -1):
             if self._pool[i][0] == key:
                 _, tex = self._pool.pop(i)
+                # A retired texture can still have metered DATA in the
+                # parser carry.  Reuse starts with a full rewrite, so none
+                # of that old content may consume the new generation's
+                # upload budget.
+                self._discard_texture_uploads(tex)
                 return self._sync_aux_state(tex)
         return create()
 
     def _release(self, texture) -> None:
         """Retire a texture for reuse (delete only past the pool cap)."""
+        # The texture is no longer eligible for presentation.  Drop uploads
+        # that were queued for its previous role before retaining it in the
+        # pool; otherwise rapid level switches drain obsolete whole tiles.
+        self._discard_texture_uploads(texture)
         dtype = getattr(texture, '_data_dtype', None)
         if self._pool_max <= 0 or dtype is None:
             with contextlib.suppress(Exception):
@@ -229,6 +240,29 @@ class _DoubleBufferedTexture(_TransformHoldMixin):
             _, old = self._pool.pop(0)
             with contextlib.suppress(Exception):
                 old.delete()
+
+    def _discard_texture_uploads(self, texture) -> tuple[int, int]:
+        """Drop obsolete GLIR DATA for one unbound or retired texture."""
+        glir_queue = getattr(texture, 'glir', None)
+        texture_id = getattr(texture, 'id', None)
+        if glir_queue is None or texture_id is None:
+            return 0, 0
+        from napari.experimental import _glir_metering
+
+        commands, nbytes = _glir_metering.discard_pending_uploads(
+            glir_queue,
+            (texture_id,),
+        )
+        self._discarded_upload_commands += commands
+        self._discarded_upload_bytes += nbytes
+        if nbytes:
+            LOGGER.debug(
+                'discarded %d obsolete texture uploads (%.1f MiB) for id %s',
+                commands,
+                nbytes / 2**20,
+                texture_id,
+            )
+        return commands, nbytes
 
     @property
     def shape(self) -> tuple:
@@ -422,6 +456,11 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         """Stage a full-volume rewrite (e.g. a pass-boundary backdrop)."""
         self._begin_transform_hold()
         self._stage_deadline = time.monotonic() + 2.0
+        # This full rewrite is authoritative for the back texture.  Purge
+        # any patch or catch-up traffic from the superseded generation now,
+        # rather than spending many frames uploading pixels that the SIZE +
+        # DATA below will immediately replace.
+        self._discard_texture_uploads(self._back)
         # a full write supersedes everything staged before it
         self._log = [(None, data, clim)]
         for key in self._applied:
@@ -581,8 +620,8 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
             offset is None for offset, _data, _clim in self._log[start:]
         )
 
-    def _queued_upload_bytes(self) -> int:
-        """Bytes of DATA commands queued (pre-flush) for this pair.
+    def _queued_upload_bytes(self, texture_ids=None) -> int:
+        """Bytes of DATA commands queued (pre-flush) for selected textures.
 
         The meter only accounts for uploads it has *deferred*; commands
         still sitting in the GLIR queue (staged since the last flush)
@@ -591,7 +630,11 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         """
         try:
             commands = self._front.glir._shared._commands
-            ids = {self._front.id, self._back.id}
+            ids = (
+                {self._front.id, self._back.id}
+                if texture_ids is None
+                else {int(value) for value in texture_ids}
+            )
         except AttributeError:  # pragma: no cover - vispy internals moved
             return 0
         return sum(
@@ -601,27 +644,22 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         )
 
     def _uploads_settled(self, deadline: float) -> bool:
-        """Whether staged uploads have reached the GPU (deadline-bounded).
+        """Whether the staged back-texture uploads have reached the GPU.
 
         The GLIR meter defers texture uploads across frames; a swap
         before the drain renders whatever the back texture held before.
-        The deadline bounds the wait under a sustained upload stream.
-        Full rewrites additionally wait out the pre-flush window (their
-        upload may not even have been flushed yet, let alone metered);
-        small patch batches skip that check — they complete within one
-        frame budget, ahead of the draw that samples them.
+        Only this pair's back texture is relevant: unrelated layer uploads
+        must not block presentation.  A time deadline may schedule retries,
+        but it must never authorize a partially uploaded texture.
         """
         from napari.experimental import _glir_metering
 
         if not _glir_metering.is_installed():
             return True
-        if time.monotonic() >= deadline:
-            return True
-        if _glir_metering.pending_upload_bytes() > 0:
+        texture_ids = (self._back.id,)
+        if _glir_metering.pending_upload_bytes(texture_ids) > 0:
             return False
-        return not (
-            self._front_pending_full() and self._queued_upload_bytes() > 0
-        )
+        return self._queued_upload_bytes(texture_ids) == 0
 
     # -- full-refresh interception --
 
@@ -711,9 +749,11 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         self.release_presents()
         self._log = []
         if self._back is not self._front:
+            self._discard_texture_uploads(self._back)
             with contextlib.suppress(Exception):  # pragma: no cover
                 self._back.delete()
         for _key, tex in self._pool:
+            self._discard_texture_uploads(tex)
             with contextlib.suppress(Exception):  # pragma: no cover
                 tex.delete()
         self._pool = []

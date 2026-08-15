@@ -443,8 +443,11 @@ def test_held_present_self_releases_by_deadline(
         _wait_for_idle_loader(qtbot, loader)
         dbuf = loader._dbuf
 
-        # settle engagement leftovers: a headless canvas never flushes
-        # GLIR, so zero the deadlines and present until the pair is clean
+        # Settle engagement leftovers: a headless canvas never flushes
+        # GLIR, so bypass only the pre-flush queue measurement.  Deadlines
+        # must not authorize presentation of incomplete texture uploads.
+        monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
+
         def clean():
             dbuf._stage_deadline = 0.0
             dbuf._reshape_deadline = 0.0
@@ -452,8 +455,6 @@ def test_held_present_self_releases_by_deadline(
             return not dbuf.dirty and not dbuf._reshape_pending
 
         qtbot.waitUntil(clean, timeout=10000)
-        # isolate the hold: the pre-flush upload gate never opens headless
-        monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda: 0)
         node = loader._get_volume_node()
         front_before = dbuf._front
 

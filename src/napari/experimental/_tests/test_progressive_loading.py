@@ -1,6 +1,7 @@
 import os
 import sys
 import threading
+import time
 
 import dask.array as da
 import numpy as np
@@ -303,6 +304,424 @@ def test_auto_level_3d_follows_zoom(
     _wait_for_idle_loader(qtbot, loader)
     assert len(loader._data[0].loaded_chunks) > 0
     loader.close()
+
+
+def test_auto_level_switch_waits_and_keeps_only_latest_target(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """A busy texture transaction must not queue intermediate levels."""
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+
+    current = int(layer.data_level)
+    first, latest = [
+        level for level in range(len(multiscale_3d_arrays)) if level != current
+    ]
+    target = {'level': first}
+    busy = {'value': True}
+    monkeypatch.setattr(
+        loader,
+        '_camera_bbox_level0',
+        lambda _displayed: np.array([[0, 0, 0], [64, 64, 64]]),
+    )
+    monkeypatch.setattr(
+        loader,
+        '_zoom_target_level_3d',
+        lambda: target['level'],
+    )
+    monkeypatch.setattr(
+        loader,
+        '_level_switch_busy',
+        lambda: busy['value'],
+    )
+    monkeypatch.setattr(loader, '_serialize_level_switches', lambda: True)
+
+    assert not loader._apply_auto_level()
+    assert int(layer.data_level) == current
+    assert loader._pending_auto_level == first
+
+    target['level'] = latest
+    assert not loader._apply_auto_level()
+    assert int(layer.data_level) == current
+    assert loader._pending_auto_level == latest
+
+    busy['value'] = False
+    monkeypatch.setattr(loader, '_claim_level_switch', lambda: True)
+    assert loader._apply_auto_level()
+    assert int(layer.data_level) == latest
+    assert loader._pending_auto_level is None
+    loader.close()
+
+
+def test_auto_level_adopts_startup_level_without_claiming_gate(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """An unchanged startup level cannot wait for a nonexistent upload."""
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._release_level_switch()
+    current = int(layer.data_level)
+    loader._auto_locked = None
+    layer._locked_data_level = None
+    monkeypatch.setattr(
+        loader,
+        '_camera_bbox_level0',
+        lambda _displayed: np.array([[0, 0, 0], [64, 64, 64]]),
+    )
+    monkeypatch.setattr(loader, '_zoom_target_level_3d', lambda: current)
+    monkeypatch.setattr(
+        loader,
+        '_claim_level_switch',
+        lambda: pytest.fail('gate claimed for an unchanged startup level'),
+    )
+
+    assert loader._apply_auto_level()
+    assert loader._auto_locked == current
+    assert layer._locked_data_level == current
+    assert not loader._level_switch_claimed
+    loader.close()
+
+
+def test_auto_level_switch_gate_is_shared_by_viewer(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+):
+    """Two visible channels cannot stage large level rewrites together."""
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    first_layer = add_progressive_loading_image(
+        multiscale_3d_arrays,
+        viewer=viewer,
+        name='first',
+    )
+    second_layer = add_progressive_loading_image(
+        multiscale_3d_arrays,
+        viewer=viewer,
+        name='second',
+    )
+    first = first_layer.metadata['progressive_loader']
+    second = second_layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, first)
+    _wait_for_idle_loader(qtbot, second)
+    first._release_level_switch()
+    second._release_level_switch()
+
+    class Limiter:
+        def __init__(self):
+            self.pauses = 0
+            self.resumes = 0
+
+        def pause(self):
+            self.pauses += 1
+
+        def resume(self):
+            self.resumes += 1
+
+        def cancel(self):
+            pass
+
+    first._limiter = Limiter()
+    second._limiter = Limiter()
+
+    assert first._claim_level_switch()
+    assert first._limiter.pauses == 1
+    assert second._limiter.pauses == 1
+    assert not second._claim_level_switch()
+    second._pending_auto_level = 0
+    first._release_level_switch()
+    assert first._level_switch_owner() is None
+    assert second._level_retry_timer.isActive()
+    assert first._limiter.resumes == 0
+    assert second._limiter.resumes == 0
+    second._level_retry_timer.stop()
+    second._pending_auto_level = None
+    assert second._claim_level_switch()
+    second._release_level_switch()
+    assert first._limiter.resumes == 1
+    assert second._limiter.resumes == 1
+
+    first.close()
+    second.close()
+
+
+def test_auto_level_gate_waits_for_target_texture_shape(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """A temporary thin async slice cannot release the texture gate."""
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._release_level_switch()
+    assert loader._claim_level_switch()
+    loader._level_switch_staged = True
+    monkeypatch.setattr(loader, '_level_switch_busy', lambda: False)
+    ready = {'value': False}
+    monkeypatch.setattr(
+        loader,
+        '_level_switch_shape_ready',
+        lambda: ready['value'],
+    )
+
+    loader._maybe_release_level_switch()
+    assert loader._level_switch_claimed
+
+    ready['value'] = True
+    loader._maybe_release_level_switch()
+    assert not loader._level_switch_claimed
+    loader.close()
+
+
+def test_upload_backpressure_pauses_and_resumes_all_channels(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layers = [
+        add_progressive_loading_image(
+            multiscale_3d_arrays,
+            viewer=viewer,
+            name=name,
+        )
+        for name in ('first', 'second')
+    ]
+    loaders = [layer.metadata['progressive_loader'] for layer in layers]
+    for loader in loaders:
+        _wait_for_idle_loader(qtbot, loader)
+        loader._release_level_switch()
+
+    class Limiter:
+        def __init__(self):
+            self.pauses = 0
+            self.resumes = 0
+
+        def pause(self):
+            self.pauses += 1
+
+        def resume(self):
+            self.resumes += 1
+
+        def cancel(self):
+            pass
+
+    for loader in loaders:
+        loader._limiter = Limiter()
+
+    first, second = loaders
+    first._engage_upload_backpressure()
+    assert first._upload_backpressure_active()
+    assert first._limiter.pauses == 1
+    assert second._limiter.pauses == 1
+    first._end_hold()
+    assert first._limiter.resumes == 0
+    monkeypatch.setattr(first, '_upload_backlog_bytes', lambda: 0)
+    first._release_upload_backpressure()
+    assert not first._upload_backpressure_active()
+    assert first._limiter.resumes == 1
+    assert second._limiter.resumes == 1
+
+    first.close()
+    second.close()
+
+
+def test_auto_level_waits_for_quiet_window(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """Continuous zoom input must not commit an intermediate level."""
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    calls = []
+    monkeypatch.setattr(loader, '_serialize_level_switches', lambda: True)
+    monkeypatch.setattr(
+        loader,
+        '_apply_auto_level',
+        lambda: calls.append(True) or True,
+    )
+
+    loader._level_switch_quiet_until = time.monotonic() + 1.0
+    loader._check()
+    assert calls == []
+    assert loader._level_retry_timer.isActive()
+
+    loader._level_retry_timer.stop()
+    loader._level_switch_quiet_until = 0.0
+    loader._check()
+    assert calls == [True]
+    loader.close()
+
+
+def test_auto_level_resolves_before_replaying_held_batches(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """A superseded generation is cancelled before its held GPU patches."""
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    calls = []
+    monkeypatch.setattr(
+        loader,
+        '_apply_auto_level',
+        lambda: calls.append('auto') or False,
+    )
+    monkeypatch.setattr(loader, '_end_hold', lambda: calls.append('end'))
+
+    loader._level_switch_quiet_until = 0.0
+    loader._check()
+
+    assert calls == ['auto', 'end']
+    loader.close()
+
+
+def test_auto_level_switch_defers_backdrop_gather(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """The Qt-thread level commit only prepares a cheap empty interval."""
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+
+    target = next(
+        level
+        for level in range(len(multiscale_3d_arrays))
+        if level != int(layer.data_level)
+    )
+    calls = []
+    monkeypatch.setattr(
+        loader,
+        '_camera_bbox_level0',
+        lambda _displayed: np.array([[0, 0, 0], [64, 64, 64]]),
+    )
+    monkeypatch.setattr(loader, '_zoom_target_level_3d', lambda: target)
+    monkeypatch.setattr(loader, '_serialize_level_switches', lambda: False)
+    monkeypatch.setattr(
+        loader._data,
+        'set_interval',
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    monkeypatch.setattr(layer, 'refresh', lambda **_kwargs: None)
+
+    assert loader._apply_auto_level()
+    assert len(calls) == 1
+    assert calls[0][0][0] == target
+    assert calls[0][1] == {}
+    loader.close()
+
+
+def test_anisotropic_tile_extent_preserves_small_axis():
+    from napari.experimental._progressive_loading import (
+        _anisotropic_tile_extent,
+    )
+
+    extent = _anisotropic_tile_extent(
+        np.array([109, 25830, 22318]),
+        8 * 1024**3,
+        4,
+        16384,
+    )
+
+    assert extent[0] == 109
+    assert 4400 <= extent[1] <= 4450
+    assert extent[1] == extent[2]
+    assert int(np.prod(extent, dtype=np.int64)) * 4 <= 8 * 1024**3
+
+
+def test_auto_level_uses_anisotropic_tile_capacity(
+    qtbot,
+    make_napari_viewer,
+    monkeypatch,
+):
+    """A shallow volume must not use the old isotropic cube threshold."""
+    base = da.zeros((8, 128, 128), chunks=(4, 16, 16), dtype=np.uint8)
+    levels = [base, base[:, ::2, ::2], base[:, ::4, ::4]]
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(
+        levels,
+        viewer=viewer,
+        tile_max_bytes_3d=8 * 64 * 64,
+        interval_max_bytes=8 * 64 * 64,
+        max_pixel_size_3d=0.01,
+    )
+    loader = layer.metadata['progressive_loader']
+    monkeypatch.setattr(
+        loader,
+        '_camera_bbox_level0',
+        lambda _displayed: np.array([[0, 0, 0], [8, 60, 60]]),
+    )
+
+    # The old cube-root cap was 32 and rejected level 0.  Water-filling
+    # retains all 8 Z planes and permits a 64x64 XY tile, so level 0 fits.
+    assert loader._tile_extent_3d == 32
+    np.testing.assert_array_equal(
+        loader._level_tile_extent_3d(0, [0, 1, 2]),
+        [8, 64, 64],
+    )
+    assert loader._zoom_target_level_3d() == 0
+    loader.close()
+
+
+def test_diagnostic_snapshot_reports_auto_level_state(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+):
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+
+    snapshot = loader.diagnostic_snapshot()
+
+    assert snapshot['closed'] is False
+    assert snapshot['layer'] == layer.name
+    assert snapshot['ndisplay'] == 3
+    assert snapshot['data_level'] == layer.data_level
+    assert snapshot['computed_target_level_3d'] in range(
+        len(multiscale_3d_arrays),
+    )
+    assert len(snapshot['scale_factors']) == len(multiscale_3d_arrays)
+    assert snapshot['level_interval']
+    assert snapshot['texture_shape'] is None or snapshot['texture_shape']
+
+    loader.close()
+    assert loader.diagnostic_snapshot() == {'closed': True}
 
 
 def test_auto_level_3d_respects_user_pin(
@@ -1617,10 +2036,14 @@ def _settle_dbuf(qtbot, dbuf):
     """Complete any reshape/rewrite still staged after engagement.
 
     A headless canvas never draws, so the GLIR command queue is never
-    flushed and the pre-flush present gate stays closed; zero the
-    deadlines (the production backstop) and present until the pair is
-    clean, so tests start from a swapped, non-dirty front.
+    flushed and the pre-flush present gate stays closed.  Bypass only
+    that queue measurement and present until the pair is clean, so tests
+    start from a swapped, non-dirty front.  Production deadlines must not
+    bypass incomplete texture uploads.
     """
+
+    queued_upload_bytes = dbuf._queued_upload_bytes
+    dbuf._queued_upload_bytes = lambda *_: 0
 
     def clean():
         dbuf._stage_deadline = 0.0
@@ -1628,7 +2051,10 @@ def _settle_dbuf(qtbot, dbuf):
         dbuf.present()
         return not dbuf.dirty and not dbuf._reshape_pending
 
-    qtbot.waitUntil(clean, timeout=10000)
+    try:
+        qtbot.waitUntil(clean, timeout=10000)
+    finally:
+        dbuf._queued_upload_bytes = queued_upload_bytes
 
 
 def _engaged_3d_dbuf(qtbot, make_napari_viewer, arrays):
@@ -1665,7 +2091,7 @@ def test_transform_applied_at_swap_not_before(
     dbuf = loader._dbuf
     # a headless canvas never flushes GLIR, so the pre-flush gate would
     # only open at the deadline; it is not the subject here
-    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda: 0)
+    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
     node = loader._get_volume_node()
     transform = node.transform
     old_matrix = np.array(transform.matrix, copy=True)
@@ -1714,9 +2140,9 @@ def test_full_rewrite_present_waits_for_upload_drain(
     front_before = dbuf._front
     # isolate the meter gate: the pre-flush (GLIR command queue) gate
     # never opens on a headless canvas, which never draws/flushes
-    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda: 0)
+    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
 
-    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda: 123456)
+    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda *_: 123456)
     dbuf._suppress_full = False
     vol = np.full(dbuf.shape, 9, dtype=np.uint8)
     node.set_data(vol)
@@ -1724,11 +2150,38 @@ def test_full_rewrite_present_waits_for_upload_drain(
     assert not dbuf.present()
     assert dbuf._front is front_before
 
-    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda: 0)
+    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda *_: 0)
     # the loader's own present cadence may beat the direct call
     assert dbuf.present() or dbuf._front is not front_before
     assert dbuf._front is not front_before
     assert node._texture is dbuf._front
+    loader.close()
+
+
+def test_full_rewrite_deadline_never_presents_partial_texture(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """An expired retry deadline cannot bypass pending back uploads."""
+    from napari.experimental import _glir_metering as gm
+
+    _viewer, _layer, loader = _engaged_3d_dbuf(
+        qtbot, make_napari_viewer, multiscale_3d_arrays
+    )
+    dbuf = loader._dbuf
+    node = loader._get_volume_node()
+    front_before = dbuf._front
+    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
+    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda *_: 123456)
+
+    dbuf._suppress_full = False
+    node.set_data(np.full(dbuf.shape, 13, dtype=np.uint8))
+    dbuf._stage_deadline = 0.0
+
+    assert not dbuf.present()
+    assert dbuf._front is front_before
     loader.close()
 
 
@@ -1761,10 +2214,63 @@ def test_full_rewrite_present_waits_for_preflush_queue(
 
     # a flush empties the queue (simulated: headless canvases never
     # draw); the swap proceeds
-    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda: 0)
+    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
     assert dbuf.present()
     assert dbuf._front is not front_before
     assert node._texture is dbuf._front
+    loader.close()
+
+
+def test_full_rewrite_discards_superseded_back_uploads(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """A new authoritative volume rewrite cancels old back traffic."""
+    from napari.experimental import _glir_metering as gm
+
+    _viewer, _layer, loader = _engaged_3d_dbuf(
+        qtbot, make_napari_viewer, multiscale_3d_arrays
+    )
+    dbuf = loader._dbuf
+    node = loader._get_volume_node()
+    discarded = []
+
+    def record(queue, texture_ids):
+        discarded.append((queue, tuple(texture_ids)))
+        return 0, 0
+
+    monkeypatch.setattr(gm, 'discard_pending_uploads', record)
+    dbuf._suppress_full = False
+    node.set_data(np.full(dbuf.shape, 11, dtype=np.uint8))
+
+    assert discarded
+    queue, texture_ids = discarded[-1]
+    assert queue is dbuf._back.glir
+    assert texture_ids == (dbuf._back.id,)
+    loader.close()
+
+
+def test_hiding_layer_drops_staged_texture_uploads(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """A hidden layer immediately retires its double-buffer traffic."""
+    _viewer, layer, loader = _engaged_3d_dbuf(
+        qtbot, make_napari_viewer, multiscale_3d_arrays
+    )
+    dbuf = loader._dbuf
+    closed = []
+    monkeypatch.setattr(dbuf, 'close', lambda: closed.append(True))
+
+    layer.visible = False
+
+    assert closed == [True]
+    assert loader._dbuf is None
+    assert loader._active is None
     loader.close()
 
 
@@ -1814,7 +2320,7 @@ def test_dtype_change_rewrite_routes_to_reshape(
     assert calls['full'] == 0, 'dtype change wrongly staged as a full rewrite'
     assert dbuf._reshape_pending
     # draining and presenting must not raise (the original crash)
-    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda: 0)
+    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
     dbuf._reshape_deadline = 0.0
     dbuf.present()
     loader.close()
@@ -2142,9 +2648,9 @@ def test_reshape_waits_for_backlog_drain(
     vol = np.full(new_shape, 7, dtype=np.uint8)
     # isolate the meter gate: the pre-flush (GLIR command queue) gate
     # never opens on a headless canvas, which never draws/flushes
-    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda: 0)
+    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
 
-    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda: 32 * 2**20)
+    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda *_: 32 * 2**20)
     node.set_data(vol)
     assert dbuf._reshape_pending
     # the bound texture is still the old front at the old shape
@@ -2156,7 +2662,7 @@ def test_reshape_waits_for_backlog_drain(
     assert dbuf.dirty
 
     # drain -> the next present swaps in the new-shape texture
-    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda: 0)
+    monkeypatch.setattr(gm, 'pending_upload_bytes', lambda *_: 0)
     assert dbuf.present()
     assert not dbuf._reshape_pending
     assert node._texture is dbuf._front

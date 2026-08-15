@@ -4,6 +4,7 @@ import dask.array as da
 import numpy as np
 import pytest
 
+from napari.experimental import _virtual_data as virtual_data_module
 from napari.experimental._virtual_data import (
     MultiScaleVirtualData,
     VirtualData,
@@ -117,7 +118,36 @@ def test_set_interval_chunk_aligned(dask_array):
     vdata.set_interval((10, 50), (60, 70))
     assert vdata.interval == ((0, 40), (64, 80))
     assert vdata.hyperslice.shape == (64, 40)
+
+
+def test_zero_fill_interval_uses_lazy_zero_allocation(dask_array, monkeypatch):
+    """Zero-filled resident intervals avoid an eager full-array write."""
+    vdata = VirtualData(dask_array)
+    monkeypatch.setattr(
+        virtual_data_module.np,
+        'full',
+        lambda *_args, **_kwargs: pytest.fail('eager np.full was used'),
+    )
+
+    vdata.set_interval((10, 50), (60, 70))
+
+    assert not np.any(vdata.hyperslice)
     assert vdata.translate == (0, 40)
+
+
+def test_zero_padded_view_uses_lazy_zero_allocation(dask_array, monkeypatch):
+    """Materializing a zero-padded view avoids an eager full-array write."""
+    vdata = VirtualData(dask_array)
+    monkeypatch.setattr(
+        virtual_data_module.np,
+        'full',
+        lambda *_args, **_kwargs: pytest.fail('eager np.full was used'),
+    )
+
+    result = np.asarray(vdata[10:20, 50:60])
+
+    assert result.shape == (10, 10)
+    assert not np.any(result)
 
 
 def test_set_interval_clamps_to_shape(dask_array):
@@ -296,6 +326,39 @@ def test_multiscale_backdrop_without_resident_source(base_array):
     # no interval set on the coarse level: backdrop falls back to zeros
     msvd.set_interval(0, (20, 20), (60, 60), backdrop_level=1)
     assert msvd[0].hyperslice.sum() == 0
+
+
+def test_3d_backdrop_takes_expanding_axes_outside_source_lock(monkeypatch):
+    base = np.arange(4 * 8 * 10, dtype=np.uint16).reshape(4, 8, 10)
+    coarse = base[:, ::2, ::2].copy()
+    msvd = MultiScaleVirtualData([base, coarse])
+    source = msvd[1]
+    source.set_interval((0, 0, 0), coarse.shape)
+    source.set_offset(
+        tuple(slice(0, size) for size in coarse.shape),
+        coarse,
+    )
+    taken_axes = []
+    original_take = np.take
+
+    def checked_take(array, indices, axis):
+        assert not source.lock._is_owned()
+        assert not msvd[0].lock._is_owned()
+        taken_axes.append(axis)
+        return original_take(array, indices, axis=axis)
+
+    monkeypatch.setattr(np, 'take', checked_take)
+    monkeypatch.setattr(
+        virtual_data_module,
+        'BACKDROP_GATHER_SLAB_BYTES',
+        400,
+    )
+    msvd[0].set_interval((0, 0, 0), base.shape)
+    assert msvd.fill_unloaded_from(0, 1)
+
+    expected = coarse[:, np.arange(8) // 2][:, :, np.arange(10) // 2]
+    np.testing.assert_array_equal(msvd[0].hyperslice, expected)
+    assert taken_axes == [1, 2, 1, 2]
 
 
 def test_multiscale_data_wrapper_accepts_virtual_data(dask_array):

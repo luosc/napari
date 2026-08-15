@@ -289,6 +289,66 @@ def test_metered_flush_new_size_cancels_carry(monkeypatch):
         gm.uninstall()
 
 
+def test_discard_pending_uploads_removes_carry_and_preflush_queue(
+    monkeypatch,
+):
+    """A superseded texture releases both kinds of pending upload.
+
+    The parser carry contains uploads deferred by an earlier draw, while the
+    GLIR queue contains uploads staged since that draw.  Rapid progressive
+    level changes must discard both or obsolete tiles continue draining long
+    after the camera has selected a new level.
+    """
+    monkeypatch.setattr(
+        'vispy.gloo.context.get_current_canvas',
+        lambda: None,
+    )
+    parser = FakeParser()
+    parser.add_texture3d(1)
+    parser.add_texture3d(2)
+    try:
+        assert gm.install(
+            frame_budget_bytes=512 * 2**10,
+            slab_bytes=128 * 2**10,
+        )
+        queue = glir.GlirQueue()
+        first = np.zeros((16, 256, 256), dtype=np.uint8)  # 1 MiB
+        queue.command('DATA', 1, (0, 0, 0), first)
+        queue.flush(parser)
+        state = gm._states[parser]
+        carried = data_bytes(state.carry)
+        carried_commands = len(state.carry)
+        assert carried == 512 * 2**10
+        assert gm.pending_upload_bytes() == carried
+        assert gm.pending_upload_bytes((1,)) == carried
+        assert gm.pending_upload_bytes((2,)) == 0
+
+        queued_stale = np.zeros((4, 256, 256), dtype=np.uint8)
+        queued_live = np.zeros((2, 256, 256), dtype=np.uint8)
+        queue.command('DATA', 1, (8, 0, 0), queued_stale)
+        queue.command('DATA', 2, (0, 0, 0), queued_live)
+        queue.command('INTERPOLATION', 1, 'linear')
+
+        commands, nbytes = gm.discard_pending_uploads(queue, (1,))
+        assert commands == carried_commands + 1
+        assert nbytes == carried + queued_stale.nbytes
+        assert all(
+            command[:2] != ('DATA', 1) for command in state.carry
+        )
+        assert all(
+            command[:2] != ('DATA', 1)
+            for command in queue._shared._commands
+        )
+        # Other textures and non-DATA state for the discarded id survive.
+        assert any(
+            command[:2] == ('DATA', 2)
+            for command in queue._shared._commands
+        )
+        assert ('INTERPOLATION', 1, 'linear') in queue._shared._commands
+    finally:
+        gm.uninstall()
+
+
 def test_redundant_gl_state_calls_skipped(parser):
     state = make_state(budget=2**20, slab=2**20)
     commands = [

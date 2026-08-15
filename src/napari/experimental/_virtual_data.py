@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 
+BACKDROP_GATHER_SLAB_BYTES = 32 * 1024**2
+
 
 def _regular_chunk_sizes(
     shape: Sequence[int],
@@ -219,7 +221,10 @@ class VirtualArrayView:
 
     def __array__(self, dtype=None, copy=None) -> np.ndarray:
         data = self._data
-        out = np.full(self.shape, data.fill_value, dtype=data.dtype)
+        if data.fill_value == 0:
+            out = np.zeros(self.shape, dtype=data.dtype)
+        else:
+            out = np.full(self.shape, data.fill_value, dtype=data.dtype)
         with data.lock:
             if data._min_coord is not None:
                 src_key: list = []
@@ -419,9 +424,17 @@ class VirtualData:
                     )
             used_backdrop = next_hyperslice is not None
             if next_hyperslice is None:
-                next_hyperslice = np.full(
-                    new_shape, self.fill_value, dtype=self.dtype
-                )
+                if self.fill_value == 0:
+                    # ``zeros`` uses calloc, so large allocations can remain
+                    # backed by the kernel's shared zero page until chunks or
+                    # backdrop repair write them. ``full(..., 0)`` eagerly
+                    # touches every page and can freeze the Qt thread for a
+                    # multi-GiB 3D interval.
+                    next_hyperslice = np.zeros(new_shape, dtype=self.dtype)
+                else:
+                    next_hyperslice = np.full(
+                        new_shape, self.fill_value, dtype=self.dtype
+                    )
 
             # Carry over data overlapping the previous interval to avoid
             # re-fetching and visual flashing.
@@ -604,16 +617,42 @@ class MultiScaleVirtualData:
             with src.lock:
                 if src._min_coord is None or src.hyperslice.size == 0:
                     return None
-                indices = []
-                for d in range(self.ndim):
-                    coords = (
-                        np.arange(min_coord[d], max_coord[d]) + 0.5
-                    ) * ratio[d]
-                    idx = coords.astype(np.int64) - src._min_coord[d]
-                    indices.append(
-                        np.clip(idx, 0, src.hyperslice.shape[d] - 1),
-                    )
-                return src.hyperslice[np.ix_(*indices)]
+                # Keep the lock only long enough to snapshot a stable array
+                # object and its coordinate frame. Fetch workers may update
+                # that array concurrently afterwards; a backdrop is
+                # provisional context and real destination chunks overwrite
+                # it, so a mixed-time snapshot is harmless. Holding this lock
+                # through a multi-GiB advanced-indexing gather blocks the Qt
+                # thread in ``covers`` for minutes.
+                source = src.hyperslice
+                source_min = tuple(src._min_coord)
+                source_shape = tuple(source.shape)
+
+            indices = []
+            for d in range(self.ndim):
+                coords = (np.arange(min_coord[d], max_coord[d]) + 0.5) * ratio[
+                    d
+                ]
+                idx = coords.astype(np.int64) - source_min[d]
+                indices.append(np.clip(idx, 0, source_shape[d] - 1))
+
+            # ``source[np.ix_(...)]`` uses NumPy's generic map iterator,
+            # which is disproportionately slow for large 3D volumes and can
+            # retain the GIL. Sequential ``take`` calls use contiguous native
+            # loops; skip identity axes (notably native-resolution Z) to avoid
+            # a needless full-volume copy.
+            result = source
+            took_axis = False
+            for axis, idx in enumerate(indices):
+                identity = len(idx) == source_shape[axis] and np.array_equal(
+                    idx,
+                    np.arange(source_shape[axis]),
+                )
+                if identity:
+                    continue
+                result = np.take(result, idx, axis=axis)
+                took_axis = True
+            return result if took_axis else np.array(result, copy=True)
 
         return backdrop
 
@@ -673,6 +712,9 @@ class MultiScaleVirtualData:
                 return False
             fill_min = list(dst._min_coord)
             fill_max = list(dst._max_coord)
+            interval_min = tuple(dst._min_coord)
+            interval_max = tuple(dst._max_coord)
+            destination = dst.hyperslice
             if region is not None:
                 fill_min = [
                     min(max(int(r), lo), hi)
@@ -690,11 +732,68 @@ class MultiScaleVirtualData:
                     mx <= mn for mn, mx in zip(fill_min, fill_max, strict=True)
                 ):
                     return False
-            content = backdrop(fill_min, fill_max)
-            expected = tuple(
-                mx - mn for mn, mx in zip(fill_min, fill_max, strict=True)
+
+        # The gather can span several GiB. Do it without holding the
+        # destination lock so camera/slice callbacks can inspect or replace
+        # the interval instead of blocking the Qt thread behind this repair.
+        extent = np.asarray(fill_max, dtype=np.int64) - np.asarray(
+            fill_min,
+            dtype=np.int64,
+        )
+        gather_bytes = (
+            int(np.prod(extent, dtype=np.int64)) * dst.dtype.itemsize
+        )
+        if gather_bytes > BACKDROP_GATHER_SLAB_BYTES:
+            axis = int(np.argmax(extent))
+            other_elements = max(
+                int(np.prod(np.delete(extent, axis), dtype=np.int64)),
+                1,
             )
-            if content is None or tuple(content.shape) != expected:
+            slab_size = max(
+                BACKDROP_GATHER_SLAB_BYTES
+                // (other_elements * dst.dtype.itemsize),
+                1,
+            )
+            wrote = False
+            for start in range(fill_min[axis], fill_max[axis], slab_size):
+                with dst.lock:
+                    if (
+                        dst.hyperslice is not destination
+                        or dst._min_coord is None
+                        or tuple(dst._min_coord) != interval_min
+                        or tuple(dst._max_coord) != interval_max
+                    ):
+                        break
+                slab_min = list(fill_min)
+                slab_max = list(fill_max)
+                slab_min[axis] = start
+                slab_max[axis] = min(start + slab_size, fill_max[axis])
+                wrote = (
+                    self.fill_unloaded_from(
+                        level,
+                        src_level,
+                        region=(slab_min, slab_max),
+                    )
+                    or wrote
+                )
+            return wrote
+
+        content = backdrop(fill_min, fill_max)
+        expected = tuple(
+            mx - mn for mn, mx in zip(fill_min, fill_max, strict=True)
+        )
+        if content is None or tuple(content.shape) != expected:
+            return False
+
+        with dst.lock:
+            if (
+                dst.hyperslice is not destination
+                or dst._min_coord is None
+                or tuple(dst._min_coord) != interval_min
+                or tuple(dst._max_coord) != interval_max
+            ):
+                # The view moved while the gather was running. Its result is
+                # obsolete; never write it into the replacement interval.
                 return False
             region_key = tuple(
                 slice(mn - lo, mx - lo)
