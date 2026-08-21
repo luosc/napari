@@ -1,7 +1,34 @@
 from vispy.scene.visuals import Volume as BaseVolume
+from vispy.visuals.shaders import Function
 
 from napari._vispy.visuals.util import TextureMixin
 from napari.layers.labels._labels_constants import IsoCategoricalGradientMode
+
+
+PROGRESSIVE_TEXTURE_LOOKUP = """
+vec4 progressive_texture_lookup(vec3 texcoord) {
+    vec3 target_voxel = $target_origin + texcoord * $target_shape;
+    vec3 chunk_index = floor(target_voxel / $chunk_shape) - $mask_origin;
+    bool mask_in_bounds = all(greaterThanEqual(chunk_index, vec3(0.0)))
+        && all(lessThan(chunk_index, $mask_shape));
+
+    if (mask_in_bounds) {
+        vec3 mask_coord = (chunk_index + vec3(0.5)) / $mask_shape;
+        if (texture3D($residency_texture, mask_coord).r > 0.5) {
+            return texture3D($target_texture, texcoord);
+        }
+    }
+
+    vec3 fallback_coord = $fallback_offset + texcoord * $fallback_scale;
+    bool fallback_in_bounds = all(greaterThanEqual(
+        fallback_coord, vec3(0.0)
+    )) && all(lessThanEqual(fallback_coord, vec3(1.0)));
+    if (fallback_in_bounds) {
+        return texture3D($fallback_texture, fallback_coord);
+    }
+    return vec4(0.0);
+}
+"""
 
 FUNCTION_DEFINITIONS = """
 // switch for clamping values at volume limits
@@ -329,9 +356,73 @@ class Volume(TextureMixin, BaseVolume):
     def __init__(self, *args, **kwargs) -> None:  # type: ignore [no-untyped-def]
         super().__init__(*args, **kwargs)
         self.unfreeze()
+        self._progressive_texture_state = None
         self.clamp_at_border = False
         self.iso_gradient_mode = IsoCategoricalGradientMode.FAST.value
         self.freeze()
+
+    def _build_interpolation(self) -> None:
+        """Build the ordinary lookup, then restore a streaming override."""
+        super()._build_interpolation()
+        if self._progressive_texture_state is not None:
+            self._install_progressive_texture_lookup()
+
+    def _install_progressive_texture_lookup(self) -> None:
+        state = self._progressive_texture_state
+        if state is None:
+            return
+        lookup = Function(PROGRESSIVE_TEXTURE_LOOKUP)
+        for name, value in state.items():
+            lookup[name] = value
+        self._data_lookup_fn = lookup
+        self.shared_program.frag['get_data'] = lookup
+        self._need_interpolation_update = False
+
+    def enable_progressive_texture(
+        self,
+        *,
+        target_texture,
+        fallback_texture,
+        residency_texture,
+        target_origin,
+        target_shape,
+        chunk_shape,
+        mask_origin,
+        mask_shape,
+        fallback_offset,
+        fallback_scale,
+    ) -> None:
+        """Sample resident target bricks and fall back to the old LOD.
+
+        Coordinates passed here are in GLSL ``x, y, z`` order.  The target
+        texture may be only partially initialized: the small residency
+        texture is authoritative, so uninitialized target texels are never
+        sampled.  This lets a level switch become visible one uploaded chunk
+        at a time while the previous, fully valid texture remains on screen.
+        """
+        self._progressive_texture_state = {
+            'target_texture': target_texture,
+            'fallback_texture': fallback_texture,
+            'residency_texture': residency_texture,
+            'target_origin': tuple(float(v) for v in target_origin),
+            'target_shape': tuple(float(v) for v in target_shape),
+            'chunk_shape': tuple(float(v) for v in chunk_shape),
+            'mask_origin': tuple(float(v) for v in mask_origin),
+            'mask_shape': tuple(float(v) for v in mask_shape),
+            'fallback_offset': tuple(float(v) for v in fallback_offset),
+            'fallback_scale': tuple(float(v) for v in fallback_scale),
+        }
+        self._install_progressive_texture_lookup()
+        self.update()
+
+    def disable_progressive_texture(self) -> None:
+        """Return to Vispy's ordinary single-texture lookup."""
+        if self._progressive_texture_state is None:
+            return
+        self._progressive_texture_state = None
+        self._need_interpolation_update = True
+        self._build_interpolation()
+        self.update()
 
     @property
     def iso_gradient_mode(self) -> str:
