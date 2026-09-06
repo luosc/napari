@@ -71,6 +71,9 @@ def _texture_format_will_change(texture, data, spatial_ndim: int) -> bool:
 #: front/back pairs alive at once, <= ~60 MB of spares.
 #:
 DEFAULT_TEXTURE_POOL_SIZE = 8
+#: Bound explicit seeding by callers that know the entire target is valid.
+#: Async layer slices are not implicitly seeded: they may contain placeholders.
+PROGRESSIVE_EAGER_SEED_MAX_BYTES = 256 * 1024**2
 
 
 class _TransformHoldMixin:
@@ -122,10 +125,15 @@ class _TransformHoldMixin:
         if transform is None:
             return
         current = np.asarray(transform.matrix)
-        if np.array_equal(current, self._held_matrix):
-            return
+        matrix_changed = not np.array_equal(current, self._held_matrix)
+        # ``None`` means capture has not happened yet.  Preserve an explicit
+        # copy even when the matrix is unchanged so a same-origin/shape LOD
+        # transition can distinguish "captured and unchanged" from "still
+        # waiting for the set_data event" and activate its progressive
+        # shader instead of retrying presentation forever.
         self._pending_matrix = np.array(current, copy=True)
-        transform.matrix = self._held_matrix
+        if matrix_changed:
+            transform.matrix = self._held_matrix
 
     def _apply_pending_transform(self) -> None:
         """Apply the captured matrix at the swap (content now matches).
@@ -433,22 +441,52 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
             back.interpolation = front.interpolation
         return back
 
-    def _make_texture_like(self, node, vol):
-        """Create a texture formatted for ``vol`` (new shape and dtype)."""
+    def _make_texture_for(self, node, shape, dtype):
+        """Create an allocated, uninitialized texture for a data spec."""
+        shape = tuple(int(v) for v in shape)
+        dtype = np.dtype(dtype)
         texture_format = getattr(node, 'texture_format', None)
         if texture_format is None:  # pragma: no cover - napari sets it
             texture_format = self._front.internalformat
-        seed_shape = (1, 1, 1) + vol.shape[3:]
-        rep = np.zeros(seed_shape, dtype=vol.dtype)
+        seed_shape = (1, 1, 1) + shape[3:]
+        rep = np.zeros(seed_shape, dtype=dtype)
         tex = self._seed_texture(node, self._front, texture_format, rep)
         # shared GLIR queue from birth — see _make_sibling for why
         self._front.glir.associate(tex.glir)
         # full data shape: RGB(A) volumes keep their channel dimension
-        tex.resize(tuple(vol.shape))
-        tex._data_dtype = vol.dtype
+        tex.resize(shape)
+        tex._data_dtype = dtype
         return self._sync_aux_state(tex)
 
+    def _make_texture_like(self, node, vol):
+        """Create a texture formatted for ``vol`` (new shape and dtype)."""
+        return self._make_texture_for(node, vol.shape, vol.dtype)
+
     # -- staging --
+
+    @property
+    def progressive_active(self) -> bool:
+        """Whether a target LOD is being composited over a coarse LOD."""
+        return self._progressive_transition is not None
+
+    @property
+    def progressive_ready(self) -> bool:
+        """Whether the partial target and fallback sampler are drawable."""
+        return self.progressive_active and self._progressive_ready
+
+    @property
+    def progressive_seeded_full(self) -> bool:
+        transition = self._progressive_transition
+        return bool(transition is not None and transition.get('seeded_full'))
+
+    @property
+    def progressive_residency_fraction(self) -> float | None:
+        if self._residency_cpu is None or self._residency_cpu.size == 0:
+            return None
+        return float(np.count_nonzero(self._residency_cpu)) / float(
+            self._residency_cpu.size
+        )
+
     @property
     def progressive_fully_resident(self) -> bool:
         """Whether every target chunk is staged, not just cached on CPU."""
@@ -511,6 +549,106 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         )
         self._front.glir.associate(texture.glir)
         return texture, residency, mask_origin, mask_shape
+
+    def start_progressive_reshape(self, shape, dtype, clim=None) -> bool:
+        """Allocate the empty target before Napari's async slice arrives."""
+        pending = self._progressive_pending
+        if pending is None or self.progressive_active:
+            return False
+        node = self._node
+        self._begin_transform_hold()
+        new_back = self._make_texture_for(node, shape, dtype)
+        if clim is not None:
+            new_back.set_clim(clim)
+        old_back = self._back
+        if old_back is not self._front:
+            self._discard_texture_uploads(old_back)
+            with contextlib.suppress(Exception):
+                old_back.delete()
+        self._back = new_back
+        self._shape = tuple(int(v) for v in shape[:3])
+        target = dict(pending['target'])
+        target['shape'] = self._shape
+        (
+            self._residency_texture,
+            self._residency_cpu,
+            mask_origin,
+            mask_shape,
+        ) = self._new_residency_texture(target)
+        self._progressive_transition = {
+            'fallback': dict(pending['fallback']),
+            'target': target,
+            'mask_origin': tuple(int(v) for v in mask_origin),
+            'mask_shape': tuple(int(v) for v in mask_shape),
+            'seeded_full': False,
+        }
+        self._progressive_pending = None
+        self._progressive_ready = False
+        self._progressive_complete_requested = False
+        self._log = []
+        self._applied = {id(self._front): 0, id(new_back): 0}
+        self._reshape_pending = True
+        return True
+
+    def seed_progressive_target(self, vol, clim=None) -> bool:
+        """Seed a bounded resident target and mark its whole mask valid."""
+        transition = self._progressive_transition
+        if transition is None or int(vol.nbytes) > PROGRESSIVE_EAGER_SEED_MAX_BYTES:
+            return False
+        if tuple(vol.shape[:3]) != self._shape:
+            return False
+        if clim is not None:
+            self._back.set_clim(clim)
+        self._back.check_data_format(vol)
+        self._back.scale_and_set_data(vol)
+        self._residency_cpu.fill(255)
+        self._residency_texture.set_data(self._residency_cpu)
+        transition['seeded_full'] = True
+        return True
+
+    def _cancel_progressive_reshape(self) -> None:
+        """Return to the last fully valid texture after a superseded LOD."""
+        transition = self._progressive_transition
+        if transition is None:
+            self._progressive_pending = None
+            return
+        node = self._node
+        with contextlib.suppress(Exception):
+            node.disable_progressive_texture()
+        with contextlib.suppress(Exception):
+            self._bind(self._front)
+            fallback_shape = tuple(
+                int(v) for v in transition['fallback']['shape']
+            )
+            z, y, x = fallback_shape
+            node.shared_program['u_shape'] = (x, y, z)
+            node._vol_shape = fallback_shape
+            node._need_vertex_update = True
+            matrix = transition.get('fallback_matrix')
+            transform = self._node_matrix_transform()
+            if matrix is not None and transform is not None:
+                transform.matrix = matrix
+        target = self._back
+        if target is not self._front:
+            self._discard_texture_uploads(target)
+            with contextlib.suppress(Exception):
+                target.delete()
+        if self._residency_texture is not None:
+            self._discard_texture_uploads(self._residency_texture)
+            with contextlib.suppress(Exception):
+                self._residency_texture.delete()
+        self._back = self._front
+        self._shape = tuple(self._front.shape[:3])
+        self._log = []
+        self._applied = {id(self._front): 0}
+        self._reshape_pending = False
+        self._progressive_transition = None
+        self._progressive_pending = None
+        self._progressive_ready = False
+        self._progressive_complete_requested = False
+        self._residency_texture = None
+        self._residency_cpu = None
+        self._drop_transform_hold()
 
     def activate_progressive_reshape(self) -> bool:
         """Expose the empty target with coarse fallback after matrix capture."""
@@ -623,6 +761,12 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         ``data`` is retained until both textures have applied it (the
         log drains at each :meth:`present`).
         """
+        if self.progressive_active:
+            self._back.set_data(data, offset=tuple(offset))
+            return
+        if self._back is self._front:
+            self._front.set_data(data, offset=tuple(offset))
+            return
         self._log.append((tuple(offset), data, None))
         self._stage_deadline = max(
             self._stage_deadline, time.monotonic() + 0.75
@@ -631,6 +775,14 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
 
     def stage_full(self, data, clim=None) -> None:
         """Stage a full-volume rewrite (e.g. a pass-boundary backdrop)."""
+        if self.progressive_active:
+            # The target starts intentionally uninitialized.  Its residency
+            # mask plus the coarse fallback replace the old full backdrop;
+            # admitting this rewrite would recreate the multi-GiB stall.
+            return
+        if self._back is self._front:
+            self._back = self._make_sibling(self._node, self._front)
+            self._applied = {id(self._front): 0, id(self._back): 0}
         self._begin_transform_hold()
         self._stage_deadline = time.monotonic() + 2.0
         # This full rewrite is authoritative for the back texture.  Purge
@@ -656,6 +808,10 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         re-uploads the texture the GPU is sampling.
         """
         node = self._node
+        pending = self._progressive_pending
+        if pending is not None and hasattr(node, 'enable_progressive_texture'):
+            self.start_progressive_reshape(vol.shape, vol.dtype, clim=clim)
+            return
         self._begin_transform_hold()
         new_back = self._acquire(
             vol.shape,
@@ -697,6 +853,23 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         up immediately afterwards (still off the rendered path) and the
         drained portion of the log is released.
         """
+        if self.progressive_active:
+            if not self._progressive_ready:
+                return self.activate_progressive_reshape()
+            # A completed/cancelled CPU fetch pass is not proof that this
+            # texture generation received its data. Keep the valid fallback
+            # until every target chunk AND its queued GPU uploads are ready.
+            if (
+                not self._progressive_complete_requested
+                or not self.progressive_fully_resident
+            ):
+                return False
+            texture_ids = [self._back.id]
+            if self._residency_texture is not None:
+                texture_ids.append(self._residency_texture.id)
+            if not self._uploads_settled_for(texture_ids):
+                return False
+            return self._finish_progressive_reshape()
         if not self.dirty:
             return False
         if time.monotonic() < self._present_hold_until:
@@ -717,18 +890,67 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
             back.set_clim(front.clim)
         if back.interpolation != front.interpolation:
             back.interpolation = front.interpolation
+        full_rewrite = self._front_pending_full()
         self._catch_up(back)
         try:
             self._bind(back)
         except RuntimeError:
             return False
         self._front, self._back = back, front
+        if full_rewrite:
+            # An ordinary full rewrite may belong to a manually selected
+            # level or a different tile. Its geometry is supplied by the
+            # next progressive prepare, not by the previous stable target.
+            # Until this successful swap, the old descriptor still matches
+            # the rendered front and must remain available for cancellation.
+            self._stable_descriptor = None
 
         # catch the new back up too (off the rendered path), then drop
         # the fully-applied prefix of the log to release chunk memory
         self._catch_up(front)
         self._trim_log()
         self._apply_pending_transform()
+        return True
+
+    def _finish_progressive_reshape(self) -> bool:
+        """Make the fully resident target the ordinary stable texture."""
+        transition = self._progressive_transition
+        if transition is None:
+            return False
+        node = self._node
+        target = self._back
+        old_front = self._front
+        with contextlib.suppress(Exception):
+            node.disable_progressive_texture()
+        try:
+            self._bind(target)
+        except RuntimeError:
+            return False
+        self._front = target
+        self._back = target
+        self._shape = tuple(int(v) for v in target.shape[:3])
+        self._stable_descriptor = dict(transition['target'])
+        self._reshape_pending = False
+        self._progressive_transition = None
+        self._progressive_pending = None
+        self._progressive_ready = False
+        self._progressive_complete_requested = False
+        self._log = []
+        self._applied = {id(target): 0}
+        if self._residency_texture is not None:
+            self._discard_texture_uploads(self._residency_texture)
+            with contextlib.suppress(Exception):
+                self._residency_texture.delete()
+        self._residency_texture = None
+        self._residency_cpu = None
+        # Large retired LODs must release VRAM immediately.  Keeping them in
+        # the generic texture pool defeats the single-buffer transition and
+        # is especially costly with two visible 8+ GiB channels.
+        self._discard_texture_uploads(old_front)
+        with contextlib.suppress(Exception):
+            old_front.delete()
+        with contextlib.suppress(RuntimeError):
+            node.update()
         return True
 
     def _present_reshape(self) -> bool:
@@ -753,6 +975,7 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         except RuntimeError:
             return False
         self._front = back
+        self._stable_descriptor = None
         self._release(old_front)
         self._reshape_pending = False
         # rebuild the spare at the new shape and converge it (reusing a
@@ -782,7 +1005,10 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         """Point the shader at ``texture`` (one sampler rebind)."""
         node = self._node
         node.shared_program['u_volumetex'] = texture
-        if getattr(node, '_data_lookup_fn', None) is not None:
+        if (
+            getattr(node, '_data_lookup_fn', None) is not None
+            and getattr(node, '_progressive_texture_state', None) is None
+        ):
             # interpolation lookup samples through this binding; when it
             # is None, vispy's lazy interpolation setup reads
             # node._texture at the next draw instead
@@ -829,11 +1055,15 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         must not block presentation.  A time deadline may schedule retries,
         but it must never authorize a partially uploaded texture.
         """
+        return self._uploads_settled_for((self._back.id,))
+
+    def _uploads_settled_for(self, texture_ids) -> bool:
+        """Whether every queued upload for ``texture_ids`` reached GL."""
         from napari.experimental import _glir_metering
 
         if not _glir_metering.is_installed():
             return True
-        texture_ids = (self._back.id,)
+        texture_ids = tuple(int(v) for v in texture_ids)
         if _glir_metering.pending_upload_bytes(texture_ids) > 0:
             return False
         return self._queued_upload_bytes(texture_ids) == 0
@@ -871,6 +1101,16 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
                 self._drop_transform_hold()
                 self.detach_set_data()
                 return original(vol, clim=clim, copy=copy)
+            if self.progressive_active and tuple(vol.shape[:3]) == self.shape:
+                # Allocation already happened synchronously with the LOD
+                # decision.  The async slice now supplies the target matrix
+                # (captured by the loader), not proof of valid pixels: even
+                # small slices may contain unloaded zeros or coarse backdrop.
+                # Only fetched/cached chunk delivery marks target residency.
+                if clim is not None:
+                    self._back.set_clim(clim)
+                node._last_data = vol
+                return None
             # a format change — channel count (scalar -> RGB) OR dtype
             # (e.g. uint8 -> uint16 between pyramid levels) — must
             # reshape into a texture of the matching internalformat,
@@ -881,6 +1121,12 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
             ) == self.shape and not _texture_format_will_change(
                 self._back, vol, 3
             )
+            if self._progressive_pending is not None:
+                # A data-level change may legitimately keep the same tile
+                # shape (anisotropic pyramids and cancelled latest-wins
+                # transitions).  Shape equality cannot erase its LOD
+                # descriptor or bypass the residency/fallback path.
+                same_format = False
             if same_format and self._suppress_full:
                 # caller asserts the GPU pair already matches vol
                 # (every chunk was patched): skip the redundant
@@ -920,6 +1166,8 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         forward napari writes the texture directly, so its latest
         matrix is the right one.
         """
+        if self.progressive_active:
+            self._cancel_progressive_reshape()
         self.detach_set_data()
         with contextlib.suppress(Exception):
             self._apply_pending_transform()

@@ -86,6 +86,8 @@ def _anisotropic_tile_extent_3d(
         else:
             high = cap - 1
     return np.maximum(best, 1)
+
+
 def _viewport_tile_extent_3d(
     shape: np.ndarray,
     visible_extent: np.ndarray,
@@ -649,6 +651,8 @@ class ScalarFieldBase(Layer, ABC):
             locked = self._locked_data_level
             old_level = self._data_level
             self._data_level = locked
+            if self._defer_locked_tile_updates_3d and old_level == locked:
+                return
             view_dir = self._view_direction_data(displayed_axes)
             corners = self._corners_for_locked_level(
                 locked, displayed_axes, data_bbox_int, view_dir

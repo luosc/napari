@@ -701,6 +701,7 @@ def test_repair_requests_chain_when_busy(
         interval_max_bytes=256 * 256,
     )
     loader = layer.metadata['progressive_loader']
+    release = threading.Event()
     try:
         _wait_for_idle_loader(qtbot, loader)
         layer.locked_data_level = 0
@@ -709,9 +710,14 @@ def test_repair_requests_chain_when_busy(
             timeout=10000,
         )
         _wait_for_idle_loader(qtbot, loader)
+        # Fully real-loaded regions correctly skip backdrop work. Leave one
+        # chunk missing so both requests genuinely require the gather.
+        vdata = loader._data[0]
+        with vdata.lock:
+            assert vdata.loaded_chunks
+            vdata.loaded_chunks.remove(min(vdata.loaded_chunks))
 
         fills = []
-        release = threading.Event()
 
         def slow_fill(level, lo, hi, data=None):
             fills.append(level)
@@ -726,6 +732,7 @@ def test_repair_requests_chain_when_busy(
         release.set()
         qtbot.waitUntil(lambda: len(fills) == 2, timeout=10000)
         _wait_for_idle_loader(qtbot, loader)
+        assert len(fills) == 2
         assert not loader._repair_again
     finally:
         release.set()

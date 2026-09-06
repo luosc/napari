@@ -1,3 +1,35 @@
+"""Draw and progressive loading must agree on the same 3D volume ROI."""
+
+import gc
+import weakref
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from napari.components import Dims
+from napari.experimental._progressive_loading import ProgressiveLoader
+from napari.layers import Image
+
+
+@pytest.fixture
+def tiled_layer(monkeypatch):
+    from napari._vispy.utils import gl
+
+    monkeypatch.setattr(gl, 'get_max_texture_sizes', lambda: (32768, 16384))
+    base = np.zeros((109, 256, 256), dtype=np.uint16)
+    layer = Image([base, base[:, ::2, ::2]], multiscale=True)
+    layer._slice_dims(Dims(ndim=3, ndisplay=3))
+    monkeypatch.setattr(layer, 'refresh', lambda **_kwargs: None)
+    layer._data_level = 0
+    layer._locked_data_level = 0
+    layer._max_tile_extent_3d = 128
+    layer._tile_max_bytes_3d = 8 * 1024**2
+    layer._interval_max_bytes_3d = 8 * 1024**2
+    layer._tile_margin_3d = 1.0
+    return layer
+
+
 def owner_for(layer, bbox):
     # Isolate ownership/geometry without launching fetch workers or a canvas.
     loader = ProgressiveLoader.__new__(ProgressiveLoader)
@@ -11,6 +43,10 @@ def owner_for(layer, bbox):
     loader._layer_bbox_provider_3d = weakref.WeakMethod(loader._draw_bbox_level0)
     loader._install_layer_bbox_provider_3d()
     return loader
+
+
+def draw(layer, bbox):
+    layer._update_level_and_corners(np.asarray(bbox), (64, 96), [0, 1, 2])
 
 
 def test_full_depth_roi_survives_screen_plane_draw(tiled_layer):

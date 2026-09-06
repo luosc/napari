@@ -90,6 +90,11 @@ LOGGER = logging.getLogger(__name__)
 
 _LEVEL_SWITCH_OWNER_ATTR = '_napari_progressive_level_switch_owner'
 _UPLOAD_BACKPRESSURE_ATTR = '_napari_progressive_upload_backpressure'
+_UPLOAD_REPLAY_CURSOR_ATTR = '_napari_progressive_upload_replay_cursor'
+_UPLOAD_REPLAY_SCHEDULED_ATTR = '_napari_progressive_upload_replay_scheduled'
+_UPLOAD_RECONCILE_SCHEDULED_ATTR = (
+    '_napari_progressive_upload_reconcile_scheduled'
+)
 
 #: Maximum size of the always-resident coarsest level, in bytes.
 DEFAULT_RESIDENT_MAX_BYTES = 256 * 1024**2
@@ -936,6 +941,8 @@ class ProgressiveLoader:
         self._interval_max_bytes = interval_max_bytes
         self._auto_level_3d = auto_level_3d
         self._max_pixel_size_3d = float(max_pixel_size_3d)
+        self._lod_hysteresis_fraction = DEFAULT_LOD_HYSTERESIS_FRACTION
+        self._last_lod_diagnostic: dict[str, object] = {}
         self._max_chunks_per_pass = max(int(max_chunks_per_pass), 1)
         self._texture_patching = texture_patching
         self._texture_patches = 0
@@ -1009,6 +1016,7 @@ class ProgressiveLoader:
         self._worker = None
         self._generation = 0
         self._active: tuple | None = None
+        self._active_progressive_texture = None
         self._chunks_done = 0
         self._chunks_total = 0
         self._last_refresh = 0.0
@@ -1060,6 +1068,12 @@ class ProgressiveLoader:
         self._level_retry_timer.setSingleShot(True)
         self._level_retry_timer.setInterval(0)
         self._level_retry_timer.timeout.connect(self._check)
+        self._progressive_present_timer = QTimer()
+        self._progressive_present_timer.setSingleShot(True)
+        self._progressive_present_timer.setInterval(16)
+        self._progressive_present_timer.timeout.connect(
+            self._retry_progressive_present
+        )
 
         def _debounced_check(event=None):
             self._debounce_timer.start()
@@ -1285,6 +1299,13 @@ class ProgressiveLoader:
             'chunks_total': int(self._chunks_total),
             'fetch_worker_active': self._worker is not None,
             'resident_worker_active': self._resident_worker is not None,
+            'repair_worker_active': self._repair_worker is not None,
+            'repair_again': bool(self._repair_again),
+            'camera_retile_pending': bool(self._camera_retile_pending),
+            'resize_pending': bool(self._resize_pending),
+            'tile_updates_deferred_3d': bool(
+                layer._defer_locked_tile_updates_3d
+            ),
             'holding': bool(self._holding),
             'held_batches': len(self._held_batches),
             'texture_patches': int(self._texture_patches),
@@ -1296,6 +1317,7 @@ class ProgressiveLoader:
                 if viewer.dims.ndisplay == 3
                 else None
             )
+            snapshot['lod_screen_space'] = dict(self._last_lod_diagnostic)
         with contextlib.suppress(Exception):
             bbox = self._camera_bbox_level0(displayed)
             snapshot['camera_bbox_level0'] = (
@@ -1449,6 +1471,8 @@ class ProgressiveLoader:
             self._debounce_timer.stop()
         with contextlib.suppress(Exception):
             self._level_retry_timer.stop()
+        self._progressive_present_timer.stop()
+        self._progressive_present_retry_scheduled = False
         self._restore_slicing()
         self._data = []
         self._viewer = None  # type: ignore[assignment]
@@ -1642,6 +1666,7 @@ class ProgressiveLoader:
             self._user_locked = True
             self._auto_locked = None
             self._pending_auto_level = None
+            self._clear_deferred_tile_updates()
             self._release_level_switch()
         # else: an echo of the level auto mode set; keep auto mode active.
 
@@ -1682,18 +1707,43 @@ class ProgressiveLoader:
             right, up, _view = basis
             projection = np.sqrt(right**2 + up**2)[-len(displayed) :]
 
-        target = 0
-        for level in range(n_levels - 1, -1, -1):
+        pixel_sizes = []
+        for level in range(n_levels):
             factors = np.take(
-                np.asarray(self._data._scale_factors[level]),
+                np.asarray(self._data._scale_factors[level], dtype=float),
                 displayed,
             )
-            pixel_size = data_zoom * float(np.max(factors))
-            if pixel_size <= self._max_pixel_size_3d:
-                target = level
+            projected = (
+                zoom
+                * pixel_ratio
+                * layer_scale
+                * factors
+                * projection
+            )
+            pixel_sizes.append(float(np.max(projected, initial=0.0)))
+
+        pixel_target = 0
+        for level in range(n_levels - 1, -1, -1):
+            if pixel_sizes[level] <= self._max_pixel_size_3d:
+                pixel_target = level
                 break
 
+        current = int(
+            self._auto_locked
+            if self._auto_locked is not None
+            else layer.data_level
+        )
+        if 0 <= current < n_levels and pixel_target > current:
+            lower = self._max_pixel_size_3d * (
+                1.0 - self._lod_hysteresis_fraction
+            )
+            if pixel_sizes[pixel_target] > lower:
+                pixel_target = current
+
+        target = pixel_target
+
         bbox = self._camera_bbox_level0(displayed)
+        rejected = []
 
         # Coarsen until the viewport tile fits the memory budget AND can
         # be fetched in a reasonable number of chunks — a fully zoomed-out
@@ -1738,11 +1788,6 @@ class ProgressiveLoader:
                         }
                     )
                     continue
-                wanted = np.minimum(
-                    np.ceil(visible * self._tile_margin_3d),
-                    level_extent,
-                )
-                extent = np.minimum(extent, wanted.astype(np.int64))
             nbytes = np.prod(extent, dtype=np.int64) * vdata.dtype.itemsize
             chunk_shape = np.take(
                 np.asarray(vdata.chunk_shape, dtype=np.int64),
@@ -1808,6 +1853,33 @@ class ProgressiveLoader:
             texture_itemsize,
             self._gl_max_texture_size_3d,
         )
+
+    def _texture_descriptor_3d(self, level, corners, displayed):
+        """Describe a rendered tile in array order for cross-LOD sampling."""
+        displayed = list(displayed)
+        if len(displayed) != 3 or displayed != sorted(displayed):
+            return None
+        corners = np.asarray(corners, dtype=np.int64)
+        origin = corners[0, displayed]
+        shape = corners[1, displayed] - origin + 1
+        return {
+            'origin': tuple(int(v) for v in origin),
+            'shape': tuple(int(v) for v in shape),
+            'scale_factor': tuple(
+                float(v)
+                for v in np.take(
+                    np.asarray(self._data._scale_factors[level]),
+                    displayed,
+                )
+            ),
+            'chunk_shape': tuple(
+                int(v)
+                for v in np.take(
+                    np.asarray(self._data[level].chunk_shape), displayed
+                )
+            ),
+        }
+
     def _install_layer_bbox_provider_3d(self) -> None:
         """Let locked-level draws share the loader's current volume ROI."""
         self._layer._progressive_bbox_provider_3d = (
@@ -1956,6 +2028,7 @@ class ProgressiveLoader:
 
     def _release_level_switch(self) -> None:
         """Release the texture gate and wake loaders with newer targets."""
+        self._schedule_upload_backpressure_reconcile()
         if not self._level_switch_claimed:
             return
         self._level_switch_claimed = False
@@ -2057,6 +2130,36 @@ class ProgressiveLoader:
                     limiter.pause()
             _glir_metering.add_drain_callback(loader._on_uploads_drained)
 
+    def _schedule_upload_backpressure_reconcile(self) -> None:
+        """Recheck the shared pause after cancellation or gate cleanup.
+
+        Removing the final queued upload need not emit a GLIR drain event.
+        Defer the recheck until the current state transition is complete;
+        the normal release guards still protect real uploads and holds.
+        """
+        viewer = self._viewer
+        if (
+            viewer is None
+            or not self._upload_backpressure_active()
+            or getattr(viewer, _UPLOAD_RECONCILE_SCHEDULED_ATTR, False)
+        ):
+            return
+        setattr(viewer, _UPLOAD_RECONCILE_SCHEDULED_ATTR, True)
+        viewer_ref = weakref.ref(viewer)
+
+        def reconcile():
+            viewer = viewer_ref()
+            if viewer is None:
+                return
+            with contextlib.suppress(AttributeError):
+                delattr(viewer, _UPLOAD_RECONCILE_SCHEDULED_ATTR)
+            for loader in _progressive_loaders(viewer):
+                if not loader._closed:
+                    loader._release_upload_backpressure()
+                    break
+
+        QTimer.singleShot(0, reconcile)
+
     def _release_upload_backpressure(self) -> None:
         """Replay a bounded byte window after GLIR drains.
 
@@ -2155,7 +2258,10 @@ class ProgressiveLoader:
 
         with contextlib.suppress(AttributeError):
             delattr(viewer, _UPLOAD_BACKPRESSURE_ATTR)
-        loaders = list(_progressive_loaders(viewer))
+        with contextlib.suppress(AttributeError):
+            delattr(viewer, _UPLOAD_REPLAY_CURSOR_ATTR)
+        with contextlib.suppress(AttributeError):
+            delattr(viewer, _UPLOAD_REPLAY_SCHEDULED_ATTR)
         for loader in loaders:
             if loader._closed or loader._holding:
                 continue
@@ -2259,7 +2365,23 @@ class ProgressiveLoader:
         at_target = (
             target == self._auto_locked and layer._locked_data_level == target
         )
-        if at_target and self._pending_auto_level is None:
+        view_dir = layer._view_direction_data(displayed_axes)
+        target_corners = layer._corners_for_locked_level(
+            target,
+            displayed_axes,
+            camera_bbox,
+            view_dir,
+        )
+        # A pan or rotation can keep the same LOD while exposing a new tile.
+        # Prepare that transition before the scalar draw changes its corners:
+        # otherwise it takes the full-backdrop/full-texture rewrite path.
+        # Use the scalar's existing hysteresis so motion inside a cached tile
+        # does not allocate another texture or replay its chunks.
+        retile = at_target and layer._locked_tile_moved(
+            target_corners, displayed_axes
+        )
+        unchanged = at_target and not retile
+        if unchanged and self._pending_auto_level is None:
             return True
 
         # Stop the old producer before waiting. This bounds the queue at the
@@ -2280,6 +2402,35 @@ class ProgressiveLoader:
             self._release_level_switch()
 
         self._pending_auto_level = None
+        old_level = int(layer.data_level)
+        old_corners = np.array(layer.corner_pixels, copy=True)
+        # Attach and describe the transition while the old texture, level and
+        # node transform are still authoritative.  The subsequent set_data
+        # callback allocates only the empty target texture; the old texture
+        # remains a shader fallback until target chunks become resident.
+        if self._double_buffer and self._viewer.dims.ndisplay == 3:
+            node = self._get_display_node()
+            if node is not None and getattr(node, '_texture', None) is not None:
+                with contextlib.suppress(Exception):
+                    dbuf = self._ensure_dbuf(node)
+                    fallback_desc = self._texture_descriptor_3d(
+                        old_level, old_corners, displayed_axes
+                    )
+                    target_desc = self._texture_descriptor_3d(
+                        target, target_corners, displayed_axes
+                    )
+                    if fallback_desc is not None and target_desc is not None:
+                        dbuf.prepare_progressive_reshape(
+                            fallback_desc, target_desc
+                        )
+                        if self._data[target].ndim == 3:
+                            dbuf.start_progressive_reshape(
+                                target_desc['shape'],
+                                self._data[target].dtype,
+                                clim=getattr(node._texture, 'clim', None),
+                            )
+                        dbuf.hold_presents()
+
         self._auto_locked = target
         layer._locked_data_level = target
         layer._data_level = target
@@ -2345,7 +2496,7 @@ class ProgressiveLoader:
         buffered, throttled refreshes defer, and the GLIR upload meter
         holds its carry.
         """
-        if self._closed or not self._interaction_hold:
+        if self._closed:
             return
         now = time.monotonic()
         self._level_switch_quiet_until = now + self._level_switch_quiet_s
@@ -2375,6 +2526,7 @@ class ProgressiveLoader:
 
         if _glir_metering.is_installed():
             _glir_metering.hold_uploads_until(self._hold_until)
+
     def _on_canvas_resize(self, event=None) -> None:
         """Coalesce transient Qt canvas sizes into one final 3D retile."""
         if self._closed:
@@ -2424,6 +2576,7 @@ class ProgressiveLoader:
         self._cancel_active()
         self._active = None
         self._pending_auto_level = None
+        self._clear_deferred_tile_updates()
         self._release_level_switch()
         dbuf = self._dbuf
         if dbuf is not None:
@@ -2468,6 +2621,8 @@ class ProgressiveLoader:
         """GLIR carry fully drained: swap pending textures, restore LOD."""
         if self._closed:
             return
+        presented = False
+        node = None
         if self._dbuf is not None:
             node = self._get_display_node()
             if (
@@ -2476,11 +2631,32 @@ class ProgressiveLoader:
                 and self._dbuf.dirty
             ):
                 with contextlib.suppress(Exception):
-                    self._dbuf.present()
+                    presented = bool(self._dbuf.present())
+        if presented and node is not None:
+            # present() catches the former front texture up off-screen,
+            # which queues another DATA upload. Request the next draw so
+            # bounded replay cannot wait forever on that pre-flush queue.
+            with contextlib.suppress(RuntimeError):
+                node.update()
         self._maybe_release_level_switch()
         self._release_upload_backpressure()
         if self._pending_auto_level is not None:
             self._level_retry_timer.start()
+        self._maybe_restore_quality()
+
+    def _schedule_progressive_present(self) -> None:
+        """Retry fallback retirement until the last GLIR upload drains."""
+        if (
+            self._closed
+            or QTimer is None
+            or self._progressive_present_retry_scheduled
+            or self._dbuf is None
+            or not getattr(self._dbuf, 'progressive_fully_resident', False)
+        ):
+            return
+        self._progressive_present_retry_scheduled = True
+        self._progressive_present_timer.start()
+
     def _retry_progressive_present(self) -> None:
         self._progressive_present_retry_scheduled = False
         if self._closed:
@@ -2500,7 +2676,16 @@ class ProgressiveLoader:
 
         if not _glir_metering.is_installed():
             return 0
-        return _glir_metering.pending_upload_bytes()
+        pending = _glir_metering.pending_upload_bytes()
+        if self._viewer is None:
+            return pending
+        queued = 0
+        for loader in _progressive_loaders(self._viewer):
+            dbuf = loader._dbuf
+            if dbuf is not None:
+                with contextlib.suppress(Exception):
+                    queued += dbuf._queued_upload_bytes()
+        return pending + queued
 
     def _maybe_restore_quality(self) -> None:
         """Restore full render quality once frames can afford it."""
@@ -2508,6 +2693,10 @@ class ProgressiveLoader:
             return
         if self._holding and not self._closed:
             return
+        if not self._closed and self._dbuf is not None and getattr(
+            self._dbuf, 'progressive_active', False
+        ):
+            return  # the new target is not fully presented yet
         from napari.experimental import _glir_metering
 
         if not self._closed and (
@@ -2550,6 +2739,7 @@ class ProgressiveLoader:
         if self._held_refresh:
             self._held_refresh = False
             self._refresh()
+        self._release_upload_backpressure()
 
     def _check(self, event=None) -> None:
         """Start a fetch pass if the current view is not fully loaded."""
@@ -2570,6 +2760,7 @@ class ProgressiveLoader:
         layer = self._layer
         retile_pending = self._resize_pending or self._camera_retile_pending
         if not layer.visible:
+            self._clear_deferred_tile_updates()
             self._end_hold()
             self._cancel_active()
             return
@@ -2601,7 +2792,13 @@ class ProgressiveLoader:
             # The coarsest level is being filled by the resident worker.
             return
         view_key = (level, tuple(min_coord), tuple(max_coord))
-        if view_key == self._active:
+        dbuf = self._dbuf
+        target_replaced = (
+            dbuf is not None
+            and getattr(dbuf, 'progressive_active', False)
+            and self._active_progressive_texture != (dbuf, id(dbuf._back))
+        )
+        if view_key == self._active and not target_replaced:
             # A pass for exactly this view is in flight or already done.
             if self._needs_final_reconcile and self._worker is None:
                 self._needs_final_reconcile = False
@@ -2828,7 +3025,26 @@ class ProgressiveLoader:
             # the still-rendered old tile never draws misplaced. Runs
             # inside the emission — nothing can paint in between.
             dbuf.capture_transform()
+            with contextlib.suppress(Exception):
+                activated = dbuf.activate_progressive_reshape()
+                if activated and getattr(
+                    dbuf, 'progressive_seeded_full', False
+                ):
+                    dbuf.finish_progressive_reshape()
+                    from napari.experimental import _glir_metering
+
+                    _glir_metering.add_drain_callback(
+                        self._on_uploads_drained
+                    )
+                    self._schedule_progressive_present()
         self._maybe_release_level_switch()
+        self._schedule_upload_backpressure_reconcile()
+        if dbuf is not None and getattr(dbuf, 'progressive_ready', False):
+            # The shader now samples the old LOD wherever the target's
+            # residency mask is empty.  A CPU/GPU full-tile backdrop would
+            # only recreate the multi-GiB upload this path is designed to
+            # eliminate.
+            return
         if self._backdrop_pending:
             return
         level = int(self._layer.data_level)
@@ -3057,6 +3273,10 @@ class ProgressiveLoader:
         self._backdrop_pending = False
         if self._closed or not self._layer.visible:
             return
+        if self._dbuf is not None and getattr(
+            self._dbuf, 'progressive_active', False
+        ):
+            return
         level = int(self._layer.data_level)
         min_coord, max_coord = self._level_interval(level)
         if np.any(max_coord <= min_coord):
@@ -3118,8 +3338,15 @@ class ProgressiveLoader:
                     [int(c) for c in min_coord],
                     [int(c) for c in max_coord],
                 )
-        self._repair_backdrop()
+        progressive_transition = self._dbuf is not None and getattr(
+            self._dbuf, 'progressive_active', False
+        )
         self._active = (level, tuple(min_coord), tuple(max_coord))
+        self._active_progressive_texture = (
+            (self._dbuf, id(self._dbuf._back))
+            if progressive_transition
+            else None
+        )
 
         # A fresh GPU target starts empty even when a cancelled pass already
         # populated all CPU chunks. Replay those chunks from RAM as well.
@@ -3139,6 +3366,16 @@ class ProgressiveLoader:
             # a lingering step-change hold would veto it with nothing
             # left to retry.
             dbuf = self._dbuf
+            if dbuf is not None and getattr(
+                dbuf, 'progressive_active', False
+            ):
+                dbuf.finish_progressive_reshape()
+                from napari.experimental import _glir_metering
+
+                _glir_metering.add_drain_callback(self._on_uploads_drained)
+                self._schedule_progressive_present()
+                self._update_node()
+                return
             if dbuf is not None and hasattr(dbuf, 'release_presents'):
                 dbuf.release_presents()
                 # In 3D the refresh triggers an async re-slice that
@@ -3156,7 +3393,7 @@ class ProgressiveLoader:
             return
 
         stages = [(level, queue)]
-        if self._coarse_first:
+        if self._coarse_first and not progressive_transition:
             stages = self._ladder_stages(level, min_coord, max_coord) + stages
 
         LOGGER.debug(
@@ -3202,22 +3439,34 @@ class ProgressiveLoader:
         # interval, the GPU texture equals the hyperslice (patches and
         # full refreshes both preserve that) — skip the redundant
         # full-tile upload; the refresh still fixes slice state.
-        if self._dbuf is not None and self._synced_backdrop_key == (
+        if (
+            not progressive_transition
+            and self._dbuf is not None
+            and self._synced_backdrop_key == (
             level,
             tuple(min_coord),
             tuple(max_coord),
+            )
         ):
             self._dbuf.suppress_next_full_upload()
         self._synced_backdrop_key = None
         dbuf = self._dbuf
-        if dbuf is not None and hasattr(dbuf, 'hold_presents'):
+        if (
+            not progressive_transition
+            and dbuf is not None
+            and hasattr(dbuf, 'hold_presents')
+        ):
             # this pass-start rewrite is zeros + carry-over until the
             # repair worker lands its backdrop; the front (previous
             # tile, correctly placed via the transform hold) renders
             # meanwhile
             dbuf.hold_presents()
         self._degrade_render_quality()
-        self._refresh(force=True)
+        if not progressive_transition:
+            # Capture the committed fetch generation and attached buffer,
+            # not the pre-pass state that is superseded just above.
+            self._repair_backdrop()
+            self._refresh(force=True)
 
         self._limiter = self._make_limiter()
         self._stages = stages
@@ -3227,12 +3476,16 @@ class ProgressiveLoader:
         self,
         level: int,
         region=None,
+        *,
+        include_loaded: bool = False,
     ) -> list[tuple[slice, ...]]:
         """Missing chunks of ``level``'s interval, in priority order.
 
         ``region`` restricts the queue to a sub-region of the interval
         (ladder stages fetch only the view's footprint at their level,
         not whatever else the level keeps resident).
+        ``include_loaded`` includes CPU-resident keys for a new empty GPU
+        target; the worker will pack these from the cached interval.
         """
         vdata = self._data[level]
         interval = region if region is not None else vdata.interval
@@ -3354,6 +3607,7 @@ class ProgressiveLoader:
             apply=apply,
             pack=pack if use_pack else None,
             limiter=self._limiter,
+            is_loaded=is_loaded,
         )
         worker.yielded.connect(
             lambda batch: self._on_chunks(generation, vdata, batch),
@@ -3487,6 +3741,7 @@ class ProgressiveLoader:
 
     def _cancel_active(self) -> None:
         self._generation += 1
+        self._repair_again = False
         self._stages = []
         self._held_batches.clear()  # all stale now
         self._upload_held_batches.clear()
@@ -3499,9 +3754,11 @@ class ProgressiveLoader:
             self._worker.quit()
             self._worker = None
         self._active = None
+        self._active_progressive_texture = None
         self._close_progress(self._pbar)
         self._pbar = None
         self._pbar_pending = 0
+        self._schedule_upload_backpressure_reconcile()
 
     def _on_chunks(
         self,
@@ -3616,6 +3873,12 @@ class ProgressiveLoader:
             return
         self._worker = None
         dbuf = self._dbuf
+        if dbuf is not None and getattr(dbuf, 'progressive_active', False):
+            dbuf.finish_progressive_reshape()
+            from napari.experimental import _glir_metering
+
+            _glir_metering.add_drain_callback(self._on_uploads_drained)
+            self._schedule_progressive_present()
         if dbuf is not None and hasattr(dbuf, 'release_presents'):
             # belt for the present veto: the pass is over, so whatever
             # is staged (chunks, backdrop) is the best content there is
@@ -3758,7 +4021,6 @@ class ProgressiveLoader:
             ndisplay not in (2, 3)
             or ndim < ndisplay
             or len(low) != ndim
-            or vdata.interval is None
         ):
             return False
         # Prepacked blocks already carry pixel data and absolute bounds.
@@ -3950,6 +4212,58 @@ class ProgressiveLoader:
         self._layer.refresh(extent=False, highlight=False, thumbnail=final)
         self._last_refresh_duration = time.monotonic() - start
 
+    @staticmethod
+    def _repair_region_loaded(vdata, min_coord, max_coord) -> bool:
+        """Prove CPU coverage without waiting on a gather in the GUI thread."""
+        if not vdata.lock.acquire(blocking=False):
+            return False  # unknown: retain the conservative repair path
+        try:
+            return vdata.is_region_loaded(min_coord, max_coord)
+        finally:
+            vdata.lock.release()
+
+    def _repair_gpu_region_complete(self, level, min_coord, max_coord) -> bool:
+        """Prove matching GPU content, independently of cached CPU chunks."""
+        dbuf = self._dbuf
+        if dbuf is None or self._viewer.dims.ndisplay != 3:
+            return False
+        node = self._get_display_node()
+        if node is None or not dbuf.matches(node):
+            return False
+        descriptor = self._texture_descriptor_3d(
+            level,
+            np.asarray([min_coord, np.asarray(max_coord) - 1]),
+            self._layer._slice_input.displayed,
+        )
+        if descriptor is None:
+            return False
+        transition = getattr(dbuf, '_progressive_transition', None)
+        if transition is not None:
+            actual = transition['target']
+            complete = dbuf.progressive_fully_resident
+        else:
+            # Geometry alone is not proof: the initial fallback also has a
+            # descriptor. Require this fetch's target to be the stable front.
+            actual = getattr(dbuf, '_stable_descriptor', None)
+            view_key = (level, tuple(min_coord), tuple(max_coord))
+            complete = (
+                self._active_progressive_texture == (dbuf, id(dbuf._front))
+                and self._active == view_key
+                and self._chunks_done == self._chunks_total
+                and self._chunks_total > 0
+                and not dbuf.dirty
+                and not dbuf._reshape_pending
+            )
+        return bool(
+            complete
+            and actual is not None
+            and all(
+                tuple(actual[key]) == tuple(value)
+                for key, value in descriptor.items()
+            )
+            and self._upload_backlog_bytes() == 0
+        )
+
     def _repair_backdrop(self) -> None:
         """Backfill unloaded regions of the active level from the coarsest.
 
@@ -3957,7 +4271,12 @@ class ProgressiveLoader:
         on a background thread (VirtualData is lock-guarded) limited to
         the currently rendered region; the layer refreshes on completion.
         """
-        if self._closed:
+        if self._closed or not self._layer.visible:
+            return
+        dbuf = self._dbuf
+        if dbuf is not None and getattr(dbuf, 'progressive_active', False):
+            # The shader fallback already covers missing target chunks.
+            self._repair_again = False
             return
         level = int(self._layer.data_level)
         if level == self._resident_level:
@@ -3965,13 +4284,18 @@ class ProgressiveLoader:
         min_coord, max_coord = self._level_interval(level)
         if np.any(max_coord <= min_coord):
             return
+        vdata = self._data[level]
+        real_loaded = self._repair_region_loaded(vdata, min_coord, max_coord)
+        if real_loaded and self._repair_gpu_region_complete(
+            level, min_coord, max_coord
+        ):
+            self._repair_again = False
+            return
         if self._repair_worker is not None:
-            # one repair at a time — but never DROP a request: the
-            # running repair covers a stale region during fast moves,
-            # and every other trigger may land while it is busy, which
-            # would leave the fresh region unfilled (black) until some
-            # unrelated later event. Chain a follow-up run instead.
-            self._repair_again = True
+            # Coalesce requests for fresh missing pixels. Once real data
+            # covers the target, only the running callback's GPU-coverage
+            # check remains necessary; another gather cannot improve it.
+            self._repair_again = not real_loaded
             return
 
         # Snapshot the pyramid for the worker. close() swaps self._data
@@ -3979,43 +4303,78 @@ class ProgressiveLoader:
         # worker (a plain function, so quit() only sets a flag nothing
         # polls), so the worker must not read state teardown invalidates.
         data = self._data
+        generation = self._generation
+        displayed = tuple(self._layer._slice_input.displayed)
+        ndisplay = self._viewer.dims.ndisplay
+        transition = getattr(dbuf, '_progressive_transition', None)
+
+        def still_current() -> bool:
+            if (
+                self._closed
+                or not self._layer.visible
+                or self._generation != generation
+                or self._data is not data
+                or self._dbuf is not dbuf
+                or self._viewer.dims.ndisplay != ndisplay
+                or tuple(self._layer._slice_input.displayed) != displayed
+                or int(self._layer.data_level) != level
+                or getattr(dbuf, '_progressive_transition', None)
+                is not transition
+            ):
+                return False
+            current_min, current_max = self._level_interval(level)
+            return np.array_equal(current_min, min_coord) and np.array_equal(
+                current_max, max_coord
+            )
 
         @thread_worker
         def repair():
-            if self._closed:
-                return False
-            return self._backdrop_fill_layered(
+            if not still_current():
+                return False, False
+            if vdata.is_region_loaded(min_coord, max_coord):
+                return False, True
+            wrote = self._backdrop_fill_layered(
                 level,
                 min_coord,
                 max_coord,
                 data=data,
             )
+            return wrote, vdata.is_region_loaded(min_coord, max_coord)
 
         worker = repair()
 
-        def on_done(wrote):
-            if self._repair_worker is worker:
-                self._repair_worker = None
-            if self._closed:
+        def on_done(result):
+            if self._repair_worker is not worker:
                 return
-            dbuf = self._dbuf
-            if dbuf is not None and hasattr(dbuf, 'release_presents'):
-                dbuf.release_presents()
-            if wrote:
-                self._refresh(force=True)
-            elif dbuf is not None:
-                # nothing to fill (fully carried over): present whatever
-                # is staged now that the veto is lifted
-                node = self._get_display_node()
-                if node is not None and dbuf.matches(node):
-                    with contextlib.suppress(Exception):
-                        dbuf.present()
-            if self._repair_again:
-                self._repair_again = False
+            self._repair_worker = None
+            again, self._repair_again = self._repair_again, False
+            if self._closed or not self._layer.visible:
+                return
+            if still_current():
+                wrote, real_loaded = result
+                real_loaded = real_loaded or self._repair_region_loaded(
+                    vdata, min_coord, max_coord
+                )
+                if dbuf is not None and hasattr(dbuf, 'release_presents'):
+                    dbuf.release_presents()
+                gpu_complete = self._repair_gpu_region_complete(
+                    level, min_coord, max_coord
+                )
+                if (wrote or real_loaded) and not gpu_complete:
+                    # CPU coverage alone cannot establish GPU coverage,
+                    # including ordinary 2D and non-progressive textures.
+                    self._refresh(force=True)
+                elif dbuf is not None:
+                    node = self._get_display_node()
+                    if node is not None and dbuf.matches(node):
+                        with contextlib.suppress(Exception):
+                            dbuf.present()
+                again = again and not real_loaded
+            if again:
                 self._repair_backdrop()
 
         worker.returned.connect(on_done)
-        worker.errored.connect(lambda _e: on_done(False))  # pragma: no cover
+        worker.errored.connect(lambda _e: on_done((False, False)))  # pragma: no cover
         self._repair_worker = worker
         worker.start()
 

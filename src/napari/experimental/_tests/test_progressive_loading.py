@@ -20,6 +20,7 @@ pytestmark = [
     ),
 ]
 
+from napari.experimental import _progressive_loading  # noqa: E402
 from napari.experimental._progressive_loading import (  # noqa: E402
     ProgressiveLoader,
     add_progressive_loading_image,
@@ -83,6 +84,8 @@ def test_chunk_priority_2d_center_first(multiscale_arrays):
 
 def test_chunk_priority_2d_empty():
     assert chunk_priority_2D([[], []], (0, 0), (0, 0)) == []
+
+
 def test_packed_batch_splits_large_or_sparse_unions():
     mib = 1024**2
     key0 = (slice(0, 16), slice(0, 512), slice(0, 512))
@@ -822,6 +825,33 @@ def test_cancelled_uploads_resume_without_another_camera_event(
     loader.close()
 
 
+def test_cancellation_reconcile_keeps_real_uploads_paused(
+    qtbot,
+    make_napari_viewer,
+    multiscale_arrays,
+    monkeypatch,
+):
+    viewer = make_napari_viewer()
+    layer = add_progressive_loading_image(multiscale_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    backlog = {'bytes': 1}
+    monkeypatch.setattr(
+        loader, '_upload_backlog_bytes', lambda: backlog['bytes']
+    )
+    loader._engage_upload_backpressure()
+    loader._cancel_active()
+    limiter = loader._make_limiter()
+    loader._limiter = limiter
+    qtbot.wait(10)
+    assert loader._upload_backpressure_active()
+    assert not limiter._go.is_set()
+    backlog['bytes'] = 0
+    loader._on_uploads_drained()
+    assert limiter._go.is_set()
+    loader.close()
+
+
 def test_progressive_target_replays_cpu_resident_chunks(
     qtbot,
     make_napari_viewer,
@@ -887,6 +917,63 @@ def test_fetch_chunks_replays_cached_data_without_source_reads():
     assert reads == [keys[1]]
     assert applied == [keys[1]]
     assert [key for batch, _block in batches for key in batch] == keys
+
+
+def test_cached_progressive_target_finishes_without_source_reads(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """A new empty texture is fully populated from previously cached chunks."""
+    _viewer, layer, loader = _engaged_3d_dbuf(
+        qtbot, make_napari_viewer, multiscale_3d_arrays
+    )
+    dbuf = loader._dbuf
+    node = loader._get_volume_node()
+    level = int(layer.data_level)
+    expected_step = (
+        loader._saved_step[1]
+        if loader._saved_step is not None
+        else float(node.relative_step_size)
+    )
+    vdata = loader._data[level]
+    lo, hi = loader._level_interval(level)
+    descriptor = loader._texture_descriptor_3d(
+        level, layer.corner_pixels, layer._slice_input.displayed
+    )
+    assert descriptor is not None
+    assert loader._stage_queue(level) == []
+
+    class NoSourceReads:
+        def __getattr__(self, name):
+            return getattr(source, name)
+
+        def __getitem__(self, _key):
+            pytest.fail('CPU-resident chunk fetched from the source again')
+
+    source = vdata.array
+    monkeypatch.setattr(vdata, 'array', NoSourceReads())
+    monkeypatch.setattr(loader, '_upload_backlog_bytes', lambda: 0)
+    monkeypatch.setattr(dbuf, '_uploads_settled_for', lambda _ids: True)
+    assert dbuf.prepare_progressive_reshape(descriptor, descriptor)
+    assert dbuf.start_progressive_reshape(dbuf.shape, vdata.dtype)
+    dbuf.capture_transform()
+    assert dbuf.activate_progressive_reshape()
+    assert dbuf.progressive_residency_fraction == 0
+    # A same-ROI async texture replacement must invalidate the old pass,
+    # even though its view key and all CPU chunks are unchanged.
+    loader._active = (level, tuple(lo), tuple(hi))
+    loader._check()
+    qtbot.waitUntil(
+        lambda: loader._worker is None and not dbuf.progressive_active,
+        timeout=5000,
+    )
+    assert loader._chunks_done == loader._chunks_total > 0
+    assert node._progressive_texture_state is None
+    assert loader._saved_step is None
+    assert float(node.relative_step_size) == pytest.approx(expected_step)
+    loader.close()
 
 
 def test_resize_settle_only_requests_repaint_for_unchanged_tile(
@@ -1034,6 +1121,8 @@ def test_anisotropic_tile_extent_preserves_small_axis():
     assert 4400 <= extent[1] <= 4450
     assert extent[1] == extent[2]
     assert int(np.prod(extent, dtype=np.int64)) * 4 <= 8 * 1024**3
+
+
 def test_viewport_tile_extent_uses_wide_texture_capacity():
     from napari.layers._scalar_field.scalar_field import (
         _viewport_tile_extent_3d,
@@ -2026,6 +2115,10 @@ def test_repair_worker_survives_close_mid_gather(
     layer.locked_data_level = 0
     _wait_for_idle_loader(qtbot, loader)
     assert layer.data_level != loader._resident_level
+    # Real-loaded regions no longer run a backdrop gather. Make this test's
+    # target genuinely need repair before holding that gather past close().
+    with loader._data[layer.data_level].lock:
+        loader._data[layer.data_level].loaded_chunks.clear()
 
     # Hold the gather open past close(), from inside the fill (so its
     # empty-pyramid guard has already passed) and only on the worker
@@ -2606,16 +2699,13 @@ def test_double_buffer_swaps_and_content_correct(
     assert loader._dbuf is not None, 'double buffer never engaged'
     node = loader._get_volume_node()
     assert loader._dbuf.matches(node)
-    # the shader samples the front texture, and the pair is distinct
-    assert node._texture is loader._dbuf._front
-    assert loader._dbuf._front is not loader._dbuf._back
     # patch log fully drained once idle (presents are drain-gated now,
     # and an unshown viewer has no draw events to spend the upload
-    # budget — poll the present like the drain callback would)
-    qtbot.waitUntil(
-        lambda: bool(loader._dbuf.present() or not loader._dbuf.dirty),
-        timeout=5000,
-    )
+    # budget — explicitly simulate that queue drain).
+    _settle_dbuf(qtbot, loader._dbuf)
+    # A completed progressive transition may keep one texture, saving VRAM.
+    assert node._texture is loader._dbuf._front
+    assert not loader._dbuf.progressive_active
     assert not loader._dbuf.dirty
     # data correctness end to end (final reconcile path)
     np.testing.assert_array_equal(
@@ -2712,6 +2802,82 @@ def test_transform_applied_at_swap_not_before(
     assert np.array_equal(np.asarray(transform.matrix), new_matrix)
     assert dbuf._held_matrix is None
     assert dbuf._pending_matrix is None
+    loader.close()
+
+
+def test_progressive_reshape_publishes_resident_chunks_over_fallback(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """A cross-LOD target is drawable before its whole texture is ready."""
+    from napari.experimental import _texture_swap
+
+    _viewer, _layer, loader = _engaged_3d_dbuf(
+        qtbot, make_napari_viewer, multiscale_3d_arrays
+    )
+    dbuf = loader._dbuf
+    node = loader._get_volume_node()
+    transform = node.transform
+    old_matrix = np.array(transform.matrix, copy=True)
+    old_shape = tuple(int(v) for v in dbuf.shape)
+    target_shape = tuple(max(1, v // 2) for v in old_shape)
+    fallback = {
+        'origin': (0, 0, 0),
+        'shape': old_shape,
+        'scale_factor': (1, 1, 1),
+        'chunk_shape': (16, 16, 16),
+    }
+    target = {
+        'origin': (0, 0, 0),
+        'shape': target_shape,
+        'scale_factor': (2, 2, 2),
+        'chunk_shape': (8, 8, 8),
+    }
+    monkeypatch.setattr(
+        _texture_swap, 'PROGRESSIVE_EAGER_SEED_MAX_BYTES', 0
+    )
+
+    assert dbuf.prepare_progressive_reshape(fallback, target)
+    assert dbuf.start_progressive_reshape(target_shape, np.uint8)
+    new_matrix = old_matrix.copy()
+    new_matrix[-1, 0] += 5
+    transform.matrix = new_matrix
+    dbuf.capture_transform()
+    assert dbuf.activate_progressive_reshape()
+    assert dbuf.progressive_ready
+    assert node._progressive_texture_state is not None
+
+    chunk = tuple(
+        slice(0, min(8, size)) for size in target_shape
+    )
+    dbuf.stage((0, 0, 0), np.ones(tuple(s.stop for s in chunk), np.uint8))
+    assert dbuf.mark_chunks_resident([chunk])
+    assert 0 < dbuf.progressive_residency_fraction <= 1
+
+    dbuf.finish_progressive_reshape()
+    monkeypatch.setattr(dbuf, '_uploads_settled_for', lambda _ids: True)
+    if dbuf.progressive_residency_fraction < 1:
+        assert not dbuf.present()
+        assert dbuf.progressive_active
+        dbuf.stage((0, 0, 0), np.ones(target_shape, np.uint8))
+        all_chunks = [
+            tuple(
+                slice(index * 8, min((index + 1) * 8, size))
+                for index, size in zip(indices, target_shape, strict=True)
+            )
+            for indices in np.ndindex(dbuf._residency_cpu.shape)
+        ]
+        dbuf.mark_chunks_resident(all_chunks)
+    assert dbuf.present()
+    assert not dbuf.progressive_active
+    assert node._progressive_texture_state is None
+    assert node._texture is dbuf._front
+    assert tuple(dbuf.shape) == target_shape
+    loader.close()
+
+
 def test_progressive_reshape_activates_when_transform_is_unchanged(
     qtbot,
     make_napari_viewer,
@@ -2973,6 +3139,7 @@ def test_hold_presents_vetoes_until_released(
     qtbot,
     make_napari_viewer,
     multiscale_3d_arrays,
+    monkeypatch,
 ):
     """The loader veto blocks presents (front keeps rendering) until
     released — the no-black-on-unprepared-interval mechanism."""
@@ -2980,6 +3147,7 @@ def test_hold_presents_vetoes_until_released(
         qtbot, make_napari_viewer, multiscale_3d_arrays
     )
     dbuf = loader._dbuf
+    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
     node = loader._get_volume_node()
     front_before = dbuf._front
 
@@ -3013,6 +3181,8 @@ def test_interactive_step_degrades_and_restores(
     layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
     loader = layer.metadata['progressive_loader']
     _wait_for_idle_loader(qtbot, loader)
+    _settle_dbuf(qtbot, loader._dbuf)
+    loader._on_uploads_drained()
     node = loader._get_volume_node()
     assert node is not None
     base_step = float(node.relative_step_size)
@@ -3090,6 +3260,8 @@ def test_quality_stays_degraded_while_backlog_pending(
     layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
     loader = layer.metadata['progressive_loader']
     _wait_for_idle_loader(qtbot, loader)
+    _settle_dbuf(qtbot, loader._dbuf)
+    loader._on_uploads_drained()
     node = loader._get_volume_node()
     base_step = float(node.relative_step_size)
 
@@ -3129,6 +3301,8 @@ def test_drain_callback_restores_quality(
     layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
     loader = layer.metadata['progressive_loader']
     _wait_for_idle_loader(qtbot, loader)
+    _settle_dbuf(qtbot, loader._dbuf)
+    loader._on_uploads_drained()
     node = loader._get_volume_node()
     base_step = float(node.relative_step_size)
 
@@ -3152,6 +3326,8 @@ def test_pass_start_degrades_quality(
     layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
     loader = layer.metadata['progressive_loader']
     _wait_for_idle_loader(qtbot, loader)
+    _settle_dbuf(qtbot, loader._dbuf)
+    loader._on_uploads_drained()
     node = loader._get_volume_node()
     base_step = float(node.relative_step_size)
 
@@ -3173,7 +3349,9 @@ def test_pass_start_degrades_quality(
     qtbot.waitUntil(lambda: len(degraded_steps) > 0, timeout=10000)
     assert degraded_steps[0] > base_step
     _wait_for_idle_loader(qtbot, loader)
-    # idle with no backlog -> the poll restored full quality
+    _settle_dbuf(qtbot, loader._dbuf)
+    loader._on_uploads_drained()
+    # Once the target is presented and uploads drain, quality is restored.
     qtbot.waitUntil(lambda: loader._saved_step is None, timeout=5000)
     assert float(node.relative_step_size) == pytest.approx(base_step)
     loader.close()
@@ -3193,6 +3371,7 @@ def test_suppress_next_full_upload_one_shot(
     qtbot.waitUntil(lambda: loader._dbuf is not None, timeout=10000)
     _wait_for_idle_loader(qtbot, loader)
     dbuf = loader._dbuf
+    _settle_dbuf(qtbot, dbuf)
     node = loader._get_volume_node()
     shape = dbuf.shape
     vol = np.zeros(shape, dtype=np.uint8)
@@ -3221,6 +3400,7 @@ def test_reshape_staged_and_swapped(
     qtbot,
     make_napari_viewer,
     multiscale_3d_arrays,
+    monkeypatch,
 ):
     """A shape-changing set_data goes through the staging texture, not
     the bound one; the next present (with no upload backlog) swaps.
@@ -3234,6 +3414,8 @@ def test_reshape_staged_and_swapped(
     qtbot.waitUntil(lambda: loader._dbuf is not None, timeout=10000)
     _wait_for_idle_loader(qtbot, loader)
     dbuf = loader._dbuf
+    _settle_dbuf(qtbot, dbuf)
+    monkeypatch.setattr(dbuf, '_queued_upload_bytes', lambda *_: 0)
     node = loader._get_volume_node()
     old_front = dbuf._front
     new_shape = tuple(s // 2 for s in dbuf.shape)
@@ -3329,16 +3511,14 @@ def test_reshape_reuses_pooled_textures(
     qtbot.waitUntil(lambda: loader._dbuf is not None, timeout=10000)
     _wait_for_idle_loader(qtbot, loader)
     dbuf = loader._dbuf
+    _settle_dbuf(qtbot, dbuf)
     node = loader._get_volume_node()
     shape_a = dbuf.shape
     shape_b = tuple(s // 2 for s in shape_a)
 
     def swap(vol):
         node.set_data(vol)
-        qtbot.waitUntil(
-            lambda: dbuf.present() or not dbuf._reshape_pending,
-            timeout=5000,
-        )
+        _settle_dbuf(qtbot, dbuf)
 
     # warm-up: a full a->b->a cycle populates the pool with two
     # textures at each shape (the first time through may create
