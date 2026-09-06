@@ -352,6 +352,16 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         self._init_common(node, pool)
         self._reshape_deadline = 0.0
         self._stage_deadline = 0.0
+        self._progressive_pending = None
+        self._progressive_transition = None
+        self._progressive_ready = False
+        self._progressive_complete_requested = False
+        self._residency_texture = None
+        self._residency_cpu = None
+        self._stable_descriptor = None
+        self._progressive_prepare_count = 0
+        self._progressive_activation_count = 0
+        self._progressive_resident_chunks = 0
 
     # -- construction helpers --
 
@@ -439,6 +449,173 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         return self._sync_aux_state(tex)
 
     # -- staging --
+    @property
+    def progressive_fully_resident(self) -> bool:
+        """Whether every target chunk is staged, not just cached on CPU."""
+        residency = self._residency_cpu
+        return bool(
+            residency is not None
+            and residency.size
+            and np.all(residency)
+        )
+
+    def prepare_progressive_reshape(self, fallback, target) -> bool:
+        """Describe an upcoming cross-LOD reshape.
+
+        Descriptors contain ``origin``, ``shape``, ``scale_factor`` and
+        ``chunk_shape`` in array ``z, y, x`` order.  The call happens before
+        napari re-slices, while the old texture and node transform are still
+        authoritative.
+        """
+        required = {'origin', 'shape', 'scale_factor', 'chunk_shape'}
+        if not required.issubset(fallback) or not required.issubset(target):
+            return False
+        if len(target['shape']) != 3 or len(fallback['shape']) != 3:
+            return False
+        if self.progressive_active:
+            self._cancel_progressive_reshape()
+        if self._stable_descriptor is None:
+            self._stable_descriptor = {
+                key: tuple(float(v) for v in fallback[key])
+                for key in required
+            }
+        else:
+            fallback = self._stable_descriptor
+        self._progressive_pending = {
+            'fallback': fallback,
+            'target': target,
+        }
+        self._progressive_prepare_count += 1
+        return True
+
+    def _new_residency_texture(self, target):
+        from vispy.gloo import Texture3D
+
+        origin = np.asarray(target['origin'], dtype=np.float64)
+        shape = np.asarray(target['shape'], dtype=np.int64)
+        chunk_shape = np.maximum(
+            np.asarray(target['chunk_shape'], dtype=np.int64), 1
+        )
+        mask_origin = np.floor_divide(
+            origin.astype(np.int64), chunk_shape
+        )
+        mask_stop = -(
+            -np.ceil(origin + shape).astype(np.int64) // chunk_shape
+        )
+        mask_shape = np.maximum(mask_stop - mask_origin, 1)
+        residency = np.zeros(tuple(mask_shape), dtype=np.uint8)
+        texture = Texture3D(
+            residency,
+            interpolation='nearest',
+            wrapping='clamp_to_edge',
+        )
+        self._front.glir.associate(texture.glir)
+        return texture, residency, mask_origin, mask_shape
+
+    def activate_progressive_reshape(self) -> bool:
+        """Expose the empty target with coarse fallback after matrix capture."""
+        transition = self._progressive_transition
+        if transition is None or self._progressive_ready:
+            return bool(self._progressive_ready)
+        if self._pending_matrix is None or self._held_matrix is None:
+            return False
+        node = self._node
+        fallback = transition['fallback']
+        target = transition['target']
+        fallback_shape = np.asarray(fallback['shape'], dtype=np.float64)
+        fallback_factor = np.asarray(
+            fallback['scale_factor'], dtype=np.float64
+        )
+        target_shape = np.asarray(target['shape'], dtype=np.float64)
+        target_factor = np.asarray(target['scale_factor'], dtype=np.float64)
+        fallback_origin = np.asarray(
+            fallback['origin'], dtype=np.float64
+        )
+        target_origin = np.asarray(target['origin'], dtype=np.float64)
+        fallback_scale = (
+            target_shape
+            * target_factor
+            / np.maximum(fallback_shape * fallback_factor, 1e-12)
+        )
+        fallback_offset = (
+            target_origin * target_factor / np.maximum(fallback_factor, 1e-12)
+            - fallback_origin
+        ) / np.maximum(fallback_shape, 1e-12)
+        transition['fallback_matrix'] = np.array(
+            self._held_matrix, copy=True
+        )
+
+        self._bind(self._back)
+        node.enable_progressive_texture(
+            target_texture=self._back,
+            fallback_texture=self._front,
+            residency_texture=self._residency_texture,
+            target_origin=target_origin[::-1],
+            target_shape=target_shape[::-1],
+            chunk_shape=np.asarray(target['chunk_shape'], dtype=float)[::-1],
+            mask_origin=np.asarray(transition['mask_origin'], dtype=float)[
+                ::-1
+            ],
+            mask_shape=np.asarray(transition['mask_shape'], dtype=float)[::-1],
+            fallback_offset=fallback_offset[::-1],
+            fallback_scale=fallback_scale[::-1],
+        )
+        z, y, x = (int(v) for v in target_shape)
+        node.shared_program['u_shape'] = (x, y, z)
+        node._vol_shape = (z, y, x)
+        node._need_vertex_update = True
+        self._apply_pending_transform()
+        self._progressive_ready = True
+        self._progressive_activation_count += 1
+        with contextlib.suppress(RuntimeError):
+            node.update()
+        return True
+
+    def mark_chunks_resident(self, chunk_keys) -> bool:
+        """Publish fetched chunks in the residency mask after their DATA."""
+        transition = self._progressive_transition
+        residency = self._residency_cpu
+        texture = self._residency_texture
+        if transition is None or residency is None or texture is None:
+            return False
+        target = transition['target']
+        chunk_shape = np.asarray(target['chunk_shape'], dtype=np.int64)
+        mask_origin = np.asarray(transition['mask_origin'], dtype=np.int64)
+        changed = []
+        for key in chunk_keys:
+            if len(key) != 3:
+                continue
+            index = np.asarray(
+                [int(part.start) for part in key], dtype=np.int64
+            ) // chunk_shape - mask_origin
+            if np.any(index < 0) or np.any(index >= residency.shape):
+                continue
+            index_tuple = tuple(int(v) for v in index)
+            if residency[index_tuple] == 0:
+                residency[index_tuple] = 255
+                changed.append(index)
+        if not changed:
+            return False
+        self._progressive_resident_chunks += len(changed)
+        changed_arr = np.asarray(changed, dtype=np.int64)
+        low = changed_arr.min(axis=0)
+        high = changed_arr.max(axis=0) + 1
+        region = tuple(slice(int(lo), int(hi)) for lo, hi in zip(low, high))
+        texture.set_data(
+            np.ascontiguousarray(residency[region]),
+            offset=tuple(int(v) for v in low),
+        )
+        with contextlib.suppress(RuntimeError):
+            self._node.update()
+        return True
+
+    def finish_progressive_reshape(self) -> None:
+        """Request fallback retirement after all target chunks are uploaded."""
+        if not self.progressive_active:
+            return
+        self._progressive_complete_requested = True
+        with contextlib.suppress(RuntimeError):
+            self._node.update()
 
     def stage(self, offset, data) -> None:
         """Stage a sub-region update; uploaded to the back texture now.

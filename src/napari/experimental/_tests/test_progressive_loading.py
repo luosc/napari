@@ -83,6 +83,50 @@ def test_chunk_priority_2d_center_first(multiscale_arrays):
 
 def test_chunk_priority_2d_empty():
     assert chunk_priority_2D([[], []], (0, 0), (0, 0)) == []
+def test_packed_batch_splits_large_or_sparse_unions():
+    mib = 1024**2
+    key0 = (slice(0, 16), slice(0, 512), slice(0, 512))
+    adjacent = (slice(16, 32), slice(0, 512), slice(0, 512))
+    far = (slice(96, 109), slice(4096, 4608), slice(4096, 4608))
+
+    assert not _progressive_loading._batch_would_overpack(
+        [key0],
+        adjacent,
+        itemsize=2,
+        max_bytes=256 * mib,
+        max_amplification=2.0,
+    )
+    assert _progressive_loading._batch_would_overpack(
+        [key0],
+        far,
+        itemsize=2,
+        max_bytes=256 * mib,
+        max_amplification=2.0,
+    )
+    assert _progressive_loading._batch_would_overpack(
+        [key0],
+        adjacent,
+        itemsize=2,
+        max_bytes=8 * mib,
+        max_amplification=2.0,
+    )
+
+
+def test_batch_upload_nbytes_handles_packed_texture_region():
+    vdata = type('VirtualDataStub', (), {'dtype': np.dtype('uint16')})()
+    keys = [(slice(0, 2), slice(0, 3), slice(0, 4))]
+    block = np.empty((2, 3, 4), dtype=np.uint16)
+
+    assert _progressive_loading._batch_upload_nbytes(
+        vdata,
+        (keys, ([0, 0, 0], [2, 3, 4], block)),
+    ) == block.nbytes
+    assert (
+        _progressive_loading._batch_upload_nbytes(vdata, keys)
+        == block.nbytes
+    )
+
+
 def test_oriented_camera_half_extent_covers_rotated_screen_plane():
     aligned = _progressive_loading._oriented_camera_half_extent(
         (1, 0, 0),
@@ -776,6 +820,73 @@ def test_cancelled_uploads_resume_without_another_camera_event(
     assert not loader._upload_backpressure_active()
     assert not loader._upload_held_batches
     loader.close()
+
+
+def test_progressive_target_replays_cpu_resident_chunks(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """Cancelling GPU uploads does not make cached CPU chunks dispensable."""
+    viewer = make_napari_viewer(ndisplay=3)
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    level = int(layer.data_level)
+    lo, hi = loader._level_interval(level)
+    assert loader._stage_queue(level) == []
+    cached_keys = loader._stage_queue(level, include_loaded=True)
+    assert cached_keys
+
+    class EmptyTarget:
+        progressive_active = True
+        progressive_seeded_full = False
+        _back = object()
+        _suppress_full = False
+
+    original_dbuf = loader._dbuf
+    target = EmptyTarget()
+    loader._dbuf = target
+    loader._double_buffer = False
+    started = []
+    monkeypatch.setattr(loader, '_degrade_render_quality', lambda: None)
+    monkeypatch.setattr(
+        loader, '_start_stage', lambda *args: started.append(args)
+    )
+    loader._start_fetch(level, lo, hi)
+    assert started
+    assert loader._stages == [(level, cached_keys)]
+    assert loader._chunks_total == len(cached_keys)
+    assert loader._chunks_done == 0
+    assert loader._active_progressive_texture == (target, id(target._back))
+    loader._dbuf = original_dbuf
+    loader.close()
+
+
+def test_fetch_chunks_replays_cached_data_without_source_reads():
+    class Source:
+        dtype = np.dtype('uint8')
+
+        def __getitem__(self, key):
+            reads.append(key)
+            return np.ones(4, dtype=self.dtype)
+
+    reads = []
+    applied = []
+    keys = [(slice(0, 4),), (slice(4, 8),)]
+    batches = list(
+        _progressive_loading._fetch_chunks.__wrapped__(
+            Source(),
+            keys,
+            is_loaded=lambda key: key == keys[0],
+            apply=lambda key, _chunk: applied.append(key),
+            pack=lambda batch: (list(batch), 'packed from RAM'),
+        )
+    )
+    assert reads == [keys[1]]
+    assert applied == [keys[1]]
+    assert [key for batch, _block in batches for key in batch] == keys
 
 
 def test_resize_settle_only_requests_repaint_for_unchanged_tile(
@@ -2601,6 +2712,56 @@ def test_transform_applied_at_swap_not_before(
     assert np.array_equal(np.asarray(transform.matrix), new_matrix)
     assert dbuf._held_matrix is None
     assert dbuf._pending_matrix is None
+def test_progressive_reshape_activates_when_transform_is_unchanged(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """A same-matrix LOD switch must not wait forever for a transform."""
+    from napari.experimental import _texture_swap
+
+    _viewer, _layer, loader = _engaged_3d_dbuf(
+        qtbot, make_napari_viewer, multiscale_3d_arrays
+    )
+    dbuf = loader._dbuf
+    node = loader._get_volume_node()
+    matrix = np.array(node.transform.matrix, copy=True)
+    old_shape = tuple(int(v) for v in dbuf.shape)
+    target_shape = tuple(max(1, v // 2) for v in old_shape)
+    fallback = {
+        'origin': (0, 0, 0),
+        'shape': old_shape,
+        'scale_factor': (1, 1, 1),
+        'chunk_shape': (16, 16, 16),
+    }
+    target = {
+        'origin': (0, 0, 0),
+        'shape': target_shape,
+        'scale_factor': (2, 2, 2),
+        'chunk_shape': (8, 8, 8),
+    }
+    monkeypatch.setattr(
+        _texture_swap, 'PROGRESSIVE_EAGER_SEED_MAX_BYTES', 0
+    )
+
+    assert dbuf.prepare_progressive_reshape(fallback, target)
+    assert dbuf.start_progressive_reshape(target_shape, np.uint8)
+
+    # The new level uses exactly the same node matrix.  Capturing that fact
+    # must satisfy the activation gate even though there is no transform to
+    # restore or apply.
+    dbuf.capture_transform()
+    assert dbuf._pending_matrix is not None
+    assert np.array_equal(dbuf._pending_matrix, matrix)
+    assert dbuf.activate_progressive_reshape()
+    assert dbuf.progressive_ready
+    assert node._progressive_texture_state is not None
+    assert np.array_equal(np.asarray(node.transform.matrix), matrix)
+    assert dbuf._held_matrix is None
+    assert dbuf._pending_matrix is None
+
+    dbuf._cancel_progressive_reshape()
     loader.close()
 
 

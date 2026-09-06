@@ -496,6 +496,50 @@ def _key_nbytes(chunk_key: tuple[slice, ...], itemsize: int) -> int:
     return n
 
 
+def _batch_union_nbytes(keys, itemsize: int) -> int:
+    """Bytes in the axis-aligned union box of chunk *keys*."""
+    if not keys:
+        return 0
+    ndim = len(keys[0])
+    extent = [
+        max(int(key[d].stop) for key in keys)
+        - min(int(key[d].start) for key in keys)
+        for d in range(ndim)
+    ]
+    return int(np.prod(extent, dtype=np.int64)) * int(itemsize)
+
+
+def _batch_would_overpack(
+    batch,
+    chunk_key,
+    itemsize: int,
+    max_bytes: int,
+    max_amplification: float,
+) -> bool:
+    """Whether adding *chunk_key* would make one upload block wasteful."""
+    if not batch:
+        return False
+    candidate = [*batch, chunk_key]
+    union_bytes = _batch_union_nbytes(candidate, itemsize)
+    useful_bytes = sum(_key_nbytes(key, itemsize) for key in candidate)
+    return union_bytes > max_bytes or union_bytes > (
+        max_amplification * useful_bytes
+    )
+
+
+def _batch_upload_nbytes(vdata: VirtualData, batch) -> int:
+    """Estimate texture bytes produced by a fetched chunk batch."""
+    block = None
+    if isinstance(batch, tuple):
+        batch, block = batch
+    if block is not None:
+        # ``_pack_upload_block`` returns ``(low, high, ndarray)`` so the
+        # absolute texture offset travels with the contiguous pixel data.
+        return int(block[2].nbytes)
+    itemsize = int(np.dtype(vdata.dtype).itemsize)
+    return sum(_key_nbytes(key, itemsize) for key in batch)
+
+
 def _oriented_camera_half_extent(
     view_direction,
     up_direction,
@@ -645,8 +689,11 @@ def _fetch_chunks(
     num_workers: int = 1,
     apply=None,
     batch_seconds: float = 0.05,
+    batch_max_bytes: int = DEFAULT_PACKED_BATCH_MAX_BYTES,
+    batch_max_amplification: float = DEFAULT_PACKED_BATCH_MAX_AMPLIFICATION,
     pack=None,
     limiter: _FetchRateLimiter | None = None,
+    is_loaded=None,
 ):
     """Fetch chunks from ``array``, yielding batches of completed keys.
 
@@ -663,6 +710,8 @@ def _fetch_chunks(
     fetched by a small thread pool (useful for GIL-releasing compute
     like numba and for remote IO); a bounded in-flight window keeps
     completion order close to the priority order of ``chunk_queue``.
+    ``is_loaded(key)`` can skip the source read and ``apply`` for a cached
+    CPU chunk; it still passes through pacing, packing, and delivery.
     """
     itemsize = np.dtype(array.dtype).itemsize
 
@@ -672,9 +721,13 @@ def _fetch_chunks(
             # and GPU upload all follow the configured byte rate
             limiter.acquire(_key_nbytes(chunk_key, itemsize))
         start = time.monotonic()
-        chunk = np.asarray(array[chunk_key])
-        if apply is not None:
-            apply(chunk_key, chunk)
+        # CPU residency does not imply residency in a newly allocated GPU
+        # target. Cached chunks still need packing/upload, but not another
+        # source read or copy into the VirtualData interval.
+        if is_loaded is None or not is_loaded(chunk_key):
+            chunk = np.asarray(array[chunk_key])
+            if apply is not None:
+                apply(chunk_key, chunk)
         LOGGER.debug(
             'fetched chunk %s in %.3fs',
             chunk_key,
@@ -685,11 +738,25 @@ def _fetch_chunks(
     def emit(batch):
         return pack(batch) if pack is not None else batch
 
+    def split_before(batch, chunk_key) -> bool:
+        return pack is not None and _batch_would_overpack(
+            batch,
+            chunk_key,
+            itemsize,
+            batch_max_bytes,
+            batch_max_amplification,
+        )
+
     if num_workers <= 1 or len(chunk_queue) <= 1:
         batch: list = []
         last_yield = time.monotonic()
         for chunk_key in chunk_queue:
-            batch.append(fetch(chunk_key))
+            fetched = fetch(chunk_key)
+            if split_before(batch, fetched):
+                yield emit(batch)
+                batch = []
+                last_yield = time.monotonic()
+            batch.append(fetched)
             now = time.monotonic()
             if now - last_yield >= batch_seconds:
                 last_yield = now
@@ -718,7 +785,12 @@ def _fetch_chunks(
                         in_flight[pool.submit(fetch, next_key)] = next_key
                     except RuntimeError:  # pool/interpreter shutting down
                         pending = iter(())
-                batch.append(future.result())
+                fetched = future.result()
+                if split_before(batch, fetched):
+                    yield emit(batch)
+                    batch = []
+                    last_yield = time.monotonic()
+                batch.append(fetched)
             now = time.monotonic()
             if batch and (now - last_yield >= batch_seconds):
                 last_yield = now
@@ -1260,6 +1332,41 @@ class ProgressiveLoader:
             )
             snapshot['discarded_upload_bytes'] = (
                 0 if dbuf is None else int(dbuf._discarded_upload_bytes)
+            )
+            snapshot['progressive_texture_active'] = bool(
+                dbuf is not None
+                and getattr(dbuf, 'progressive_active', False)
+            )
+            snapshot['progressive_texture_ready'] = bool(
+                dbuf is not None
+                and getattr(dbuf, 'progressive_ready', False)
+            )
+            snapshot['progressive_texture_pending'] = bool(
+                dbuf is not None and dbuf._progressive_pending is not None
+            )
+            snapshot['texture_reshape_pending'] = bool(
+                dbuf is not None and dbuf._reshape_pending
+            )
+            snapshot['progressive_complete_requested'] = bool(
+                dbuf is not None and dbuf._progressive_complete_requested
+            )
+            snapshot['progressive_residency_fraction'] = (
+                None
+                if dbuf is None
+                else getattr(dbuf, 'progressive_residency_fraction', None)
+            )
+            snapshot['progressive_fully_resident'] = bool(
+                dbuf is not None
+                and getattr(dbuf, 'progressive_fully_resident', False)
+            )
+            snapshot['progressive_prepare_count'] = (
+                0 if dbuf is None else int(dbuf._progressive_prepare_count)
+            )
+            snapshot['progressive_activation_count'] = (
+                0 if dbuf is None else int(dbuf._progressive_activation_count)
+            )
+            snapshot['progressive_resident_chunks'] = (
+                0 if dbuf is None else int(dbuf._progressive_resident_chunks)
             )
         with contextlib.suppress(Exception):
             node = self._get_display_node()
@@ -1884,6 +1991,11 @@ class ProgressiveLoader:
         node = self._get_display_node()
         if node is None or not dbuf.matches(node):
             return False
+        if getattr(dbuf, 'progressive_ready', False):
+            # The old level is now a shader fallback and target chunks can
+            # stream independently.  No whole-texture transaction remains
+            # to justify holding the viewer-wide producer gate.
+            return False
         if not (dbuf.dirty or dbuf._reshape_pending):
             return False
         # A superseding target makes the current partial tile the best
@@ -1967,6 +2079,80 @@ class ProgressiveLoader:
             )
         ):
             return
+        loaders = list(_progressive_loaders(viewer))
+
+        if getattr(viewer, _UPLOAD_REPLAY_SCHEDULED_ATTR, False):
+            return
+
+        # Drop cancelled generations before selecting work. Their packed
+        # blocks can be several GiB, so release the references immediately.
+        for loader in loaders:
+            loader._upload_held_batches[:] = [
+                held
+                for held in loader._upload_held_batches
+                if not loader._closed and held[0] == loader._generation
+            ]
+
+        if not loaders:
+            return
+        start = int(getattr(viewer, _UPLOAD_REPLAY_CURSOR_ATTR, 0)) % len(
+            loaders
+        )
+        cursor = start
+        selected = []
+        selected_bytes = 0
+        while True:
+            choice = None
+            for offset in range(len(loaders)):
+                index = (cursor + offset) % len(loaders)
+                loader = loaders[index]
+                if (
+                    loader._closed
+                    or loader._holding
+                    or not loader._upload_held_batches
+                ):
+                    continue
+                held = loader._upload_held_batches[0]
+                batch_bytes = max(
+                    1,
+                    _batch_upload_nbytes(held[1], held[2]),
+                )
+                if (
+                    selected
+                    and selected_bytes + batch_bytes
+                    > DEFAULT_UPLOAD_REPLAY_WINDOW_BYTES
+                ):
+                    continue
+                choice = (index, loader, held, batch_bytes)
+                break
+            if choice is None:
+                break
+            index, loader, held, batch_bytes = choice
+            loader._upload_held_batches.pop(0)
+            selected.append((loader, held))
+            selected_bytes += batch_bytes
+            cursor = (index + 1) % len(loaders)
+            if selected_bytes >= DEFAULT_UPLOAD_REPLAY_WINDOW_BYTES:
+                break
+
+        if selected:
+            setattr(viewer, _UPLOAD_REPLAY_CURSOR_ATTR, cursor)
+            setattr(viewer, _UPLOAD_REPLAY_SCHEDULED_ATTR, True)
+            QTimer.singleShot(
+                0,
+                partial(
+                    selected[0][0]._replay_upload_batches,
+                    weakref.ref(viewer),
+                    selected,
+                ),
+            )
+            return
+
+        # A held batch owned by an interacting layer stays paused until that
+        # layer's hold ends.  Do not reopen producers behind it.
+        if any(loader._upload_held_batches for loader in loaders):
+            return
+
         with contextlib.suppress(AttributeError):
             delattr(viewer, _UPLOAD_BACKPRESSURE_ATTR)
         loaders = list(_progressive_loaders(viewer))
@@ -1976,16 +2162,59 @@ class ProgressiveLoader:
             for limiter in (loader._limiter, loader._resident_limiter):
                 if limiter is not None:
                     limiter.resume()
-        for loader in loaders:
-            held, loader._upload_held_batches = (
-                loader._upload_held_batches,
-                [],
+
+    def _replay_upload_batches(
+        self,
+        viewer_ref,
+        selected,
+    ) -> None:
+        """Admit one bounded held-batch window, then await its drain."""
+        viewer = viewer_ref()
+        if viewer is not None:
+            with contextlib.suppress(AttributeError):
+                delattr(viewer, _UPLOAD_REPLAY_SCHEDULED_ATTR)
+        if viewer is None:
+            return
+
+        deferred = {}
+        nodes = []
+        for loader, held in selected:
+            generation, vdata, batch = held
+            if (
+                loader._viewer is not viewer
+                or loader._closed
+                or generation != loader._generation
+            ):
+                continue
+            if loader._holding:
+                deferred.setdefault(loader, []).append(held)
+                continue
+            loader._on_chunks(
+                generation,
+                vdata,
+                batch,
+                _from_upload_replay=True,
             )
-            for generation, vdata, batch in held:
-                QTimer.singleShot(
-                    0,
-                    partial(loader._on_chunks, generation, vdata, batch),
-                )
+            node = loader._get_display_node()
+            if node is not None and all(node is not other for other in nodes):
+                nodes.append(node)
+
+        # Interaction may begin after selection but before this Qt callback.
+        # Preserve per-layer order and let _end_hold restart the replay.
+        for loader, held_batches in deferred.items():
+            loader._upload_held_batches[:0] = held_batches
+
+        for node in nodes:
+            # Throttled chunk callbacks need not update the node themselves.
+            # Flush the whole bounded window to GLIR once per layer.
+            with contextlib.suppress(RuntimeError):
+                node.update()
+
+        # The backlog includes GLIR carry and the shared pre-flush queue, so
+        # another window is scheduled only after this one actually drains.
+        loaders = _progressive_loaders(viewer)
+        if loaders:
+            loaders[0]._release_upload_backpressure()
 
     def _apply_auto_level(self) -> bool:
         """Commit the level and tile together while in 3D Auto mode.
@@ -2252,6 +2481,18 @@ class ProgressiveLoader:
         self._release_upload_backpressure()
         if self._pending_auto_level is not None:
             self._level_retry_timer.start()
+    def _retry_progressive_present(self) -> None:
+        self._progressive_present_retry_scheduled = False
+        if self._closed:
+            return
+        dbuf = self._dbuf
+        if dbuf is None or not getattr(dbuf, 'progressive_active', False):
+            return
+        if not dbuf.progressive_fully_resident:
+            return  # further chunk delivery, not repainting, makes progress
+        self._update_node()
+        if getattr(dbuf, 'progressive_active', False):
+            self._schedule_progressive_present()
         self._maybe_restore_quality()
 
     def _upload_backlog_bytes(self) -> int:
@@ -2880,7 +3121,15 @@ class ProgressiveLoader:
         self._repair_backdrop()
         self._active = (level, tuple(min_coord), tuple(max_coord))
 
-        queue = self._stage_queue(level)
+        # A fresh GPU target starts empty even when a cancelled pass already
+        # populated all CPU chunks. Replay those chunks from RAM as well.
+        queue = self._stage_queue(
+            level,
+            include_loaded=progressive_transition
+            and not self._dbuf.progressive_seeded_full,
+        )
+        self._chunks_done = 0
+        self._chunks_total = len(queue)
 
         if not queue:
             # Everything visible is already resident (e.g. carried over
@@ -2995,7 +3244,9 @@ class ProgressiveLoader:
         else:
             queue = chunk_priority_2D(keys, interval[0], interval[1])
         return [
-            key for key in queue if _chunk_id(key) not in vdata.loaded_chunks
+            key
+            for key in queue
+            if include_loaded or _chunk_id(key) not in vdata.loaded_chunks
         ]
 
     def _ladder_stages(
@@ -3085,6 +3336,10 @@ class ProgressiveLoader:
             # for the coalesced GPU upload, so the main thread never
             # copies pixel data
             return keys, _pack_upload_block(vdata, keys)
+
+        def is_loaded(key):
+            with vdata.lock:
+                return _chunk_id(key) in vdata.loaded_chunks
 
         use_pack = (
             final_stage
@@ -3248,7 +3503,14 @@ class ProgressiveLoader:
         self._pbar = None
         self._pbar_pending = 0
 
-    def _on_chunks(self, generation: int, vdata: VirtualData, batch) -> None:
+    def _on_chunks(
+        self,
+        generation: int,
+        vdata: VirtualData,
+        batch,
+        *,
+        _from_upload_replay: bool = False,
+    ) -> None:
         """Handle a batch of fetched chunks (already applied off-thread)."""
         if generation != self._generation or self._closed:
             return
@@ -3270,8 +3532,11 @@ class ProgressiveLoader:
 
             high_water = 4 * _glir_metering.DEFAULT_FRAME_BUDGET_BYTES
             if (
-                self._upload_backpressure_active()
-                or self._upload_backlog_bytes() >= high_water
+                not _from_upload_replay
+                and (
+                    self._upload_backpressure_active()
+                    or self._upload_backlog_bytes() >= high_water
+                )
             ):
                 packed = (batch, block) if block is not None else batch
                 self._upload_held_batches.append(
@@ -3309,6 +3574,7 @@ class ProgressiveLoader:
         now = time.monotonic()
         if final:
             self._update_node()
+            self._schedule_progressive_present()
             if self._pass_all_patched:
                 # The texture already shows every chunk. Defer the full
                 # consistency refresh (thumbnail, slice state) to the
@@ -3338,6 +3604,10 @@ class ProgressiveLoader:
         coalesce naturally — repairs run one at a time — and the stage
         end triggers a final one for anything skipped.
         """
+        if self._dbuf is not None and getattr(
+            self._dbuf, 'progressive_active', False
+        ):
+            return
         if batch:
             self._repair_backdrop()
 
@@ -3440,11 +3710,30 @@ class ProgressiveLoader:
             return False
         if block is not None:
             low, high, data = block
-            return self._patch_texture_region(vdata, low, high, block=data)
-        ndim = vdata.ndim
-        low = [min(int(key[d].start) for key in batch) for d in range(ndim)]
-        high = [max(int(key[d].stop) for key in batch) for d in range(ndim)]
-        return self._patch_texture_region(vdata, low, high)
+            patched = self._patch_texture_region(
+                vdata, low, high, block=data
+            )
+        else:
+            ndim = vdata.ndim
+            low = [
+                min(int(key[d].start) for key in batch) for d in range(ndim)
+            ]
+            high = [
+                max(int(key[d].stop) for key in batch) for d in range(ndim)
+            ]
+            patched = self._patch_texture_region(vdata, low, high)
+        dbuf = self._dbuf
+        if patched and dbuf is not None and getattr(
+            dbuf, 'progressive_active', False
+        ):
+            displayed = list(self._layer._slice_input.displayed)
+            if len(displayed) == 3:
+                projected = [
+                    tuple(key[axis] for axis in displayed) for key in batch
+                ]
+                with contextlib.suppress(Exception):
+                    dbuf.mark_chunks_resident(projected)
+        return patched
 
     def _patch_texture_region(
         self,
@@ -3471,6 +3760,13 @@ class ProgressiveLoader:
             or len(low) != ndim
             or vdata.interval is None
         ):
+            return False
+        # Prepacked blocks already carry pixel data and absolute bounds.
+        # Reading interval here would take the worker's data lock
+        # on the Qt thread while another chunk is copied/packed. Keep the
+        # guard only when reading the live hyperslice; packed blocks are
+        # checked against the current texture and corners below.
+        if block is None and vdata.interval is None:
             return False
         plane = self._displayed_plane(int(self._layer.data_level))
         if plane is None:
