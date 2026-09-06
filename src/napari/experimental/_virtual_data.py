@@ -306,6 +306,12 @@ class VirtualData:
         )
         self._min_coord: list[int] | None = None
         self._max_coord: list[int] | None = None
+        # Publish geometry as one immutable object after the locked pixel
+        # and bookkeeping update succeeds. Metadata-only readers can use
+        # this snapshot without waiting for a large hyperslice copy.
+        self._committed_interval: (
+            tuple[tuple[int, ...], tuple[int, ...]] | None
+        ) = None
         self._boundaries = chunk_boundaries(array)
         self._chunk_shape = chunk_shape_for(array)
         # Chunk keys (tuples of (start, stop) pairs) whose data is resident
@@ -329,11 +335,8 @@ class VirtualData:
 
     @property
     def interval(self) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
-        """Current resident interval as ``(min_coord, max_coord)`` or None."""
-        with self.lock:
-            if self._min_coord is None:
-                return None
-            return tuple(self._min_coord), tuple(self._max_coord)
+        """Last committed geometry; does not imply real pixel residency."""
+        return self._committed_interval
 
     def chunk_aligned_interval(
         self,
@@ -355,14 +358,46 @@ class VirtualData:
         return lo, hi
 
     def covers(self, min_coord, max_coord) -> bool:
-        """Return True if the resident interval covers the given region."""
+        """Return whether the last committed geometry covers the region."""
+        interval = self._committed_interval
+        if interval is None:
+            return False
+        lo, hi = interval
+        return all(
+            lo[d] <= int(min_coord[d]) and int(max_coord[d]) <= hi[d]
+            for d in range(self.ndim)
+        )
+
+    def is_region_loaded(
+        self,
+        min_coord: Sequence[int],
+        max_coord: Sequence[int],
+    ) -> bool:
+        """Return whether a nonempty region contains only real loaded chunks.
+
+        Unlike :meth:`covers`, this rejects provisional backdrop pixels.
+        The region must be fully inside the current resident interval.
+        The check holds ``lock`` and is safe to combine with interval or
+        array-identity checks while the caller holds the same reentrant lock.
+        """
         with self.lock:
-            if self._min_coord is None:
+            if (
+                self._min_coord is None
+                or self.hyperslice.size == 0
+                or len(min_coord) != self.ndim
+                or len(max_coord) != self.ndim
+            ):
+                return False
+            lo = tuple(int(v) for v in min_coord)
+            hi = tuple(int(v) for v in max_coord)
+            if not all(
+                self._min_coord[d] <= lo[d] < hi[d] <= self._max_coord[d]
+                for d in range(self.ndim)
+            ):
                 return False
             return all(
-                self._min_coord[d] <= int(min_coord[d])
-                and int(max_coord[d]) <= self._max_coord[d]
-                for d in range(self.ndim)
+                key in self.loaded_chunks
+                for key in chunk_ids_in_region(self._boundaries, lo, hi)
             )
 
     def set_interval(
@@ -394,15 +429,14 @@ class VirtualData:
 
         """
         new_min, new_max = self.chunk_aligned_interval(min_coord, max_coord)
+        new_interval = (tuple(new_min), tuple(new_max))
+        # A matching request is linearized at this immutable snapshot read,
+        # even if another writer is concurrently preparing a later interval.
+        # Do not inspect the separate mutable bounds without the pixel lock.
+        if new_interval == self._committed_interval:
+            return
         with self.lock:
-            prev_min = self._min_coord
-            prev_hyperslice = self.hyperslice
-
-            if (
-                prev_min is not None
-                and new_min == prev_min
-                and new_max == self._max_coord
-            ):
+            if new_interval == self._committed_interval:
                 return
 
             new_shape = [
@@ -436,8 +470,11 @@ class VirtualData:
                         new_shape, self.fill_value, dtype=self.dtype
                     )
 
-            # Carry over data overlapping the previous interval to avoid
-            # re-fetching and visual flashing.
+            # A backdrop callback may reenter set_interval and write real
+            # chunks. Carry pixels and their bookkeeping from that same
+            # post-callback state, not pixels from the superseded interval.
+            prev_min = self._min_coord
+            prev_hyperslice = self.hyperslice
             if prev_min is not None and prev_hyperslice.size:
                 src_key = []
                 dst_key = []
@@ -460,13 +497,9 @@ class VirtualData:
                         tuple(src_key)
                     ]
 
-            self._min_coord = new_min
-            self._max_coord = new_max
-            self.translate = tuple(new_min)
-            self.hyperslice = next_hyperslice
-
-            # Drop bookkeeping for chunks that fell outside the interval.
-            self.loaded_chunks = {
+            # Prepare bookkeeping before committing geometry, so a failed
+            # allocation cannot leave the published interval inconsistent.
+            next_loaded_chunks = {
                 key
                 for key in self.loaded_chunks
                 if all(
@@ -474,7 +507,7 @@ class VirtualData:
                     for d, (start, stop) in enumerate(key)
                 )
             }
-            self.chunk_source = {
+            next_chunk_source = {
                 key: src
                 for key, src in self.chunk_source.items()
                 if all(
@@ -490,7 +523,15 @@ class VirtualData:
                     new_min,
                     new_max,
                 ):
-                    self.chunk_source.setdefault(chunk_id, backdrop_source)
+                    next_chunk_source.setdefault(chunk_id, backdrop_source)
+
+            self._min_coord = new_min
+            self._max_coord = new_max
+            self.translate = new_interval[0]
+            self.hyperslice = next_hyperslice
+            self.loaded_chunks = next_loaded_chunks
+            self.chunk_source = next_chunk_source
+            self._committed_interval = new_interval
 
     def set_offset(self, key: tuple[slice, ...], value) -> None:
         """Write ``value`` at ``key`` (absolute coordinates), clipped.
@@ -636,17 +677,32 @@ class MultiScaleVirtualData:
                 idx = coords.astype(np.int64) - source_min[d]
                 indices.append(np.clip(idx, 0, source_shape[d] - 1))
 
+            if any(len(idx) == 0 for idx in indices):
+                return np.empty(
+                    tuple(len(idx) for idx in indices), dtype=source.dtype
+                )
+
+            # Crop with views before expanding any axis. Otherwise a narrow
+            # destination slab can still copy the entire source extent of
+            # the remaining axes into each intermediate ``take`` result.
+            crop = tuple(
+                slice(int(idx[0]), int(idx[-1]) + 1) for idx in indices
+            )
+            result = source[crop]
+            indices = [
+                idx - sl.start for idx, sl in zip(indices, crop, strict=True)
+            ]
+
             # ``source[np.ix_(...)]`` uses NumPy's generic map iterator,
             # which is disproportionately slow for large 3D volumes and can
             # retain the GIL. Sequential ``take`` calls use contiguous native
             # loops; skip identity axes (notably native-resolution Z) to avoid
             # a needless full-volume copy.
-            result = source
             took_axis = False
             for axis, idx in enumerate(indices):
-                identity = len(idx) == source_shape[axis] and np.array_equal(
+                identity = len(idx) == result.shape[axis] and np.array_equal(
                     idx,
-                    np.arange(source_shape[axis]),
+                    np.arange(result.shape[axis]),
                 )
                 if identity:
                     continue
@@ -685,6 +741,8 @@ class MultiScaleVirtualData:
         level: int,
         src_level: int,
         region=None,
+        *,
+        _expected_destination: np.ndarray | None = None,
     ) -> bool:
         """Fill not-yet-loaded chunk regions of ``level`` from ``src_level``.
 
@@ -703,12 +761,16 @@ class MultiScaleVirtualData:
         Returns True if anything was written.
 
         """
-        backdrop = self.backdrop_for(level, src_level)
-        if backdrop is None:
-            return False
         dst = self._data[level]
         with dst.lock:
-            if dst._min_coord is None or dst.hyperslice.size == 0:
+            if (
+                dst._min_coord is None
+                or dst.hyperslice.size == 0
+                or (
+                    _expected_destination is not None
+                    and dst.hyperslice is not _expected_destination
+                )
+            ):
                 return False
             fill_min = list(dst._min_coord)
             fill_max = list(dst._max_coord)
@@ -732,6 +794,12 @@ class MultiScaleVirtualData:
                     mx <= mn for mn, mx in zip(fill_min, fill_max, strict=True)
                 ):
                     return False
+            if dst.is_region_loaded(fill_min, fill_max):
+                return False
+
+        backdrop = self.backdrop_for(level, src_level)
+        if backdrop is None:
+            return False
 
         # The gather can span several GiB. Do it without holding the
         # destination lock so camera/slice callbacks can inspect or replace
@@ -773,6 +841,7 @@ class MultiScaleVirtualData:
                         level,
                         src_level,
                         region=(slab_min, slab_max),
+                        _expected_destination=destination,
                     )
                     or wrote
                 )
