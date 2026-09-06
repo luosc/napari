@@ -340,6 +340,9 @@ class ScalarFieldBase(Layer, ABC):
         # Viewport bbox from the most recent draw, as
         # (displayed_axes, data_bbox_int); see _update_level_and_corners.
         self._last_data_bbox: tuple | None = None
+        # Optional weak method supplied by an owning progressive 3D loader.
+        # The draw path maps a screen plane, not a volume-depth interval.
+        self._progressive_bbox_provider_3d = None
 
         # Experimental: maximum per-axis extent (in data pixels) of the
         # region sliced for a locked multiscale level in 3D. When set,
@@ -568,6 +571,9 @@ class ScalarFieldBase(Layer, ABC):
             )
             return
 
+        data_bbox_int = self._resolve_progressive_bbox_3d(
+            data_bbox_int, displayed_axes
+        )
         # remember the viewport bbox (level-0 data coords) so that other
         # corner computations (e.g. the locked_data_level setter, which
         # runs outside a draw) can size 3D sub-volume tiles to the view
@@ -659,6 +665,26 @@ class ScalarFieldBase(Layer, ABC):
             ):
                 self.corner_pixels = corners
                 self.refresh(extent=False, thumbnail=False)
+
+    def _resolve_progressive_bbox_3d(self, data_bbox_int, displayed_axes):
+        """Use the owner's volume bbox instead of a draw's screen plane."""
+        provider_ref = self._progressive_bbox_provider_3d
+        if self._slice_input.ndisplay != 3 or provider_ref is None:
+            return data_bbox_int
+        provider = provider_ref()
+        if provider is None:
+            return data_bbox_int
+        bbox = provider(displayed_axes)
+        if bbox is None:
+            return data_bbox_int
+        bbox = np.asarray(bbox, dtype=float)
+        if (
+            bbox.shape != (2, len(displayed_axes))
+            or not np.all(np.isfinite(bbox))
+            or np.any(bbox[1] < bbox[0])
+        ):
+            return data_bbox_int
+        return bbox
 
     def _view_direction_data(
         self, displayed_axes: list[int]

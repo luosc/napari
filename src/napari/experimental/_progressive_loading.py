@@ -798,6 +798,9 @@ class ProgressiveLoader:
         # resolution selector; suspends 3D auto level selection.
         self._user_locked = layer.locked_data_level is not None
         self._closed = False
+        self._layer_bbox_provider_3d = weakref.WeakMethod(
+            self._draw_bbox_level0
+        )
 
         self._worker = None
         self._generation = 0
@@ -1132,6 +1135,7 @@ class ProgressiveLoader:
             return
         self.disable_debug_overlay()
         self._closed = True
+        self._remove_layer_bbox_provider_3d()
         with contextlib.suppress(Exception):
             # kill any pending debounced trigger so no fetch pass can
             # start after close
@@ -1503,6 +1507,19 @@ class ProgressiveLoader:
             texture_itemsize,
             self._gl_max_texture_size_3d,
         )
+    def _install_layer_bbox_provider_3d(self) -> None:
+        """Let locked-level draws share the loader's current volume ROI."""
+        self._layer._progressive_bbox_provider_3d = (
+            self._layer_bbox_provider_3d
+        )
+
+    def _remove_layer_bbox_provider_3d(self) -> None:
+        """Detach only this loader's provider, never a replacement owner."""
+        if getattr(self._layer, '_progressive_bbox_provider_3d', None) is (
+            self._layer_bbox_provider_3d
+        ):
+            self._layer._progressive_bbox_provider_3d = None
+
 
     def _camera_bbox_level0(self, displayed_axes) -> np.ndarray | None:
         """Approximate visible bbox around the camera, in level-0 coords.
@@ -1764,12 +1781,15 @@ class ProgressiveLoader:
         """
         layer = self._layer
         if not self._auto_level_3d or self._user_locked:
+            self._remove_layer_bbox_provider_3d()
+            self._clear_deferred_tile_updates()
             self._pending_auto_level = None
             self._release_level_switch()
             return True
         if self._viewer.dims.ndisplay != 3:
             self._release_auto_level()
             return True
+        self._install_layer_bbox_provider_3d()
         displayed_axes = layer._slice_input.displayed
         camera_bbox = self._camera_bbox_level0(displayed_axes)
         if camera_bbox is None:
@@ -1860,6 +1880,8 @@ class ProgressiveLoader:
 
     def _release_auto_level(self) -> None:
         """Give level control back to napari (e.g. on 2D or teardown)."""
+        self._remove_layer_bbox_provider_3d()
+        self._clear_deferred_tile_updates()
         self._pending_auto_level = None
         self._release_level_switch()
         layer = self._layer
