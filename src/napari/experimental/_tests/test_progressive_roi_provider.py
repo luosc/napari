@@ -13,6 +13,46 @@ def owner_for(layer, bbox):
     return loader
 
 
+def test_full_depth_roi_survives_screen_plane_draw(tiled_layer):
+    layer = tiled_layer
+    volume_bbox = np.array([[-20, 32, 64], [140, 96, 160]])
+    screen_plane_bbox = np.array([[54, 32, 64], [54, 96, 160]])
+    owner = owner_for(layer, volume_bbox)
+    expected = layer._corners_for_locked_level(0, [0, 1, 2], volume_bbox)
+    layer.corner_pixels = expected.copy()
+
+    draw(layer, screen_plane_bbox)
+
+    np.testing.assert_array_equal(layer.corner_pixels, expected)
+    np.testing.assert_array_equal(layer.corner_pixels[:, 0], [0, 108])
+    np.testing.assert_array_equal(layer._last_data_bbox[1], volume_bbox)
+    assert owner._draw_bbox_level0([0, 1, 2]) is not None
+
+
+def test_rotated_roi_uses_live_provider_not_cached_plane(tiled_layer):
+    layer = tiled_layer
+    bbox = np.array([[4, 24, 40], [104, 120, 136]])
+    owner = owner_for(layer, bbox)
+    draw(layer, [[54, 64, 64], [54, 128, 160]])
+    expected = layer._corners_for_locked_level(0, [0, 1, 2], bbox)
+    np.testing.assert_array_equal(layer.corner_pixels, expected)
+
+    rotated_bbox = np.array([[0, 48, 16], [109, 112, 176]])
+    owner._camera_bbox_level0 = lambda _axes: rotated_bbox
+    draw(layer, [[54, 64, 64], [54, 128, 160]])
+    expected = layer._corners_for_locked_level(0, [0, 1, 2], rotated_bbox)
+    np.testing.assert_array_equal(layer.corner_pixels, expected)
+    np.testing.assert_array_equal(layer._last_data_bbox[1], rotated_bbox)
+
+
+def test_unowned_layer_retains_screen_plane_behavior(tiled_layer):
+    bbox = np.array([[54, 32, 64], [54, 96, 160]])
+    expected = tiled_layer._corners_for_locked_level(0, [0, 1, 2], bbox)
+    draw(tiled_layer, bbox)
+    np.testing.assert_array_equal(tiled_layer.corner_pixels, expected)
+    assert np.diff(tiled_layer.corner_pixels[:, 0])[0] + 1 == 32
+
+
 @pytest.mark.parametrize('inactive', ['closed', 'disabled', 'user_locked', 'released', 'wrong_level', '2d'])
 def test_inactive_owner_falls_back(tiled_layer, inactive):
     owner = owner_for(tiled_layer, [[0, 0, 0], [109, 96, 160]])

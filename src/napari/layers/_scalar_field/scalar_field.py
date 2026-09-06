@@ -86,6 +86,64 @@ def _anisotropic_tile_extent_3d(
         else:
             high = cap - 1
     return np.maximum(best, 1)
+def _viewport_tile_extent_3d(
+    shape: np.ndarray,
+    visible_extent: np.ndarray,
+    margin: float,
+    max_bytes: int,
+    itemsize: int,
+    gl_max: int | None,
+) -> np.ndarray:
+    """Fit a viewport-shaped 3D tile into the texture byte budget.
+
+    A water-filled tile is deliberately balanced across the large axes. That
+    wastes usable capacity for a wide viewport: the visible brick can fit in
+    aggregate while one screen-plane axis exceeds the balanced extent. Start
+    with the complete visible footprint, then spend remaining capacity on a
+    proportional render margin.
+    """
+    shape = np.maximum(np.asarray(shape, dtype=np.int64), 1)
+    limited = np.array(shape, copy=True)
+    if gl_max is not None:
+        limited = np.minimum(limited, int(gl_max))
+    visible = np.clip(
+        np.ceil(visible_extent).astype(np.int64),
+        1,
+        limited,
+    )
+    max_elements = max(int(max_bytes) // max(int(itemsize), 1), 1)
+    quantum = _TILE_EXTENT_QUANTUM_3D
+
+    def quantized(scale: float) -> np.ndarray:
+        wanted = np.ceil(visible * scale).astype(np.int64)
+        wanted = -(-wanted // quantum) * quantum
+        return np.minimum(np.maximum(wanted, visible), limited)
+
+    minimum = quantized(1.0)
+    if int(np.prod(minimum, dtype=np.int64)) > max_elements:
+        return _anisotropic_tile_extent_3d(
+            shape,
+            max_bytes,
+            itemsize,
+            gl_max,
+        )
+
+    margin = max(float(margin), 1.0)
+    ideal = quantized(margin)
+    if int(np.prod(ideal, dtype=np.int64)) <= max_elements:
+        return ideal
+
+    low, high = 1.0, margin
+    best = minimum
+    for _ in range(24):
+        scale = (low + high) / 2.0
+        candidate = quantized(scale)
+        if int(np.prod(candidate, dtype=np.int64)) <= max_elements:
+            best = candidate
+            low = scale
+        else:
+            high = scale
+    return best
 
 
 def _make_level_materializer(
@@ -353,6 +411,10 @@ class ScalarFieldBase(Layer, ABC):
         # behavior of always slicing the full locked level.
         self._max_tile_extent_3d: int | None = None
         self._tile_max_bytes_3d: int | None = None
+        # Freeze locked 3D tile geometry while a Qt resize gesture emits
+        # transient canvas sizes; the progressive loader applies the final
+        # viewport after its resize debounce settles.
+        self._defer_locked_tile_updates_3d = False
         # Full interval memory budget.  When a level fits entirely
         # within this budget, sub-volume tiling is skipped and the
         # whole level is rendered.  Set by the progressive loader.
@@ -732,10 +794,10 @@ class ScalarFieldBase(Layer, ABC):
         current view in level-0 data coordinates) or the middle of the
         level.
 
-        When *view_direction* is given (unit vector in displayed-data
-        coords), the tile center is biased toward the near face of the
-        volume (the side the camera sees first) so that the closest data
-        loads first after a rotation.
+        ``view_direction`` is accepted for compatibility, but does not move
+        the tile away from the viewport center. Near-to-far ordering belongs
+        in the chunk scheduler; shifting the whole tile after a rotation can
+        exclude visible screen corners.
         """
         shape_at_level = np.take(
             np.asarray(self.level_shapes[level]), displayed_axes
@@ -771,37 +833,43 @@ class ScalarFieldBase(Layer, ABC):
         downsample = np.take(
             np.asarray(self.downsample_factors[level]), displayed_axes
         )
+        bbox = None
+        if data_bbox_int is not None and np.all(np.isfinite(data_bbox_int)):
+            bbox = np.asarray(data_bbox_int, dtype=float) / downsample
+
         # Compute an anisotropic tile extent that fits the byte budget.
-        # Axes already smaller than the cap keep their full size; the
-        # budget is distributed to larger axes so anisotropic data
-        # (e.g. Z=42, Y=304, X=657) shows more of the volume.
+        # When a viewport is known, preserve its aspect ratio: a balanced
+        # tile can reject a wide footprint even though its aggregate bytes
+        # fit. Axes already smaller than the cap keep their full size.
         tile_bytes = self._tile_max_bytes_3d
         if tile_bytes is not None:
             # Vispy promotes scalar non-uint8 volume data to float32.
             itemsize = 1 if self.dtype == np.uint8 else 4
             gl_max = gl_max_3d if gl_max_3d is not None else extent_cap
-            tile_extent = _anisotropic_tile_extent_3d(
-                shape_at_level,
-                tile_bytes,
-                itemsize,
-                gl_max,
-            )
+            if bbox is not None:
+                visible_extent = np.minimum(
+                    np.maximum(np.ceil(bbox[1] - bbox[0]), 1),
+                    shape_at_level,
+                )
+                tile_extent = _viewport_tile_extent_3d(
+                    shape_at_level,
+                    visible_extent,
+                    getattr(self, '_tile_margin_3d', 1.0),
+                    tile_bytes,
+                    itemsize,
+                    gl_max,
+                )
+            else:
+                tile_extent = _anisotropic_tile_extent_3d(
+                    shape_at_level,
+                    tile_bytes,
+                    itemsize,
+                    gl_max,
+                )
         else:
             tile_extent = np.minimum(shape_at_level, extent_cap)
-        if data_bbox_int is not None and np.all(np.isfinite(data_bbox_int)):
-            bbox = np.asarray(data_bbox_int, dtype=float) / downsample
+        if bbox is not None:
             center = bbox.mean(axis=0)
-
-            # Bias toward the near face: shift the center against the
-            # view direction so the tile covers the camera-facing side
-            # of the volume rather than its geometric center.
-            if view_direction is not None:
-                vd = np.asarray(view_direction, dtype=float)
-                vd_norm = np.linalg.norm(vd)
-                if vd_norm > 1e-12:
-                    vd = vd / vd_norm
-                    shift = -vd * tile_extent * 0.35
-                    center = center + shift
         else:
             center = shape_at_level / 2
         quantum = _TILE_EXTENT_QUANTUM_3D

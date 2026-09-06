@@ -83,6 +83,67 @@ def test_chunk_priority_2d_center_first(multiscale_arrays):
 
 def test_chunk_priority_2d_empty():
     assert chunk_priority_2D([[], []], (0, 0), (0, 0)) == []
+def test_oriented_camera_half_extent_covers_rotated_screen_plane():
+    aligned = _progressive_loading._oriented_camera_half_extent(
+        (1, 0, 0),
+        (0, 1, 0),
+        1.0,
+        (1, 1, 1),
+    )
+    np.testing.assert_allclose(aligned, (0.3, 1.0, 1.0))
+
+    diagonal = 1 / np.sqrt(2)
+    rotated = _progressive_loading._oriented_camera_half_extent(
+        (diagonal, diagonal, 0),
+        (0, 0, 1),
+        1.0,
+        (1, 1, 1),
+    )
+    np.testing.assert_allclose(
+        rotated,
+        ((1.0 + 0.3) * diagonal, (1.0 + 0.3) * diagonal, 1.0),
+    )
+
+
+def test_oriented_camera_half_extent_uses_viewport_aspect_ratio():
+    extent = _progressive_loading._oriented_camera_half_extent(
+        (1, 0, 0),
+        (0, 1, 0),
+        (2.0, 5.0),
+        (1, 1, 1),
+    )
+    # view=z/y/x ordering here: depth uses the larger screen half-extent,
+    # up uses height, and right uses width.
+    np.testing.assert_allclose(extent, (1.5, 2.0, 5.0))
+
+
+def test_canvas_pixel_metrics_reports_physical_device_ratio():
+    class CanvasModel:
+        size = (1080, 1920)
+
+    class SceneCanvas:
+        # Vispy order is width, height.
+        physical_size = (3840, 2160)
+
+    class QtCanvas:
+        _scene_canvas = SceneCanvas()
+
+    class QtViewer:
+        canvas = QtCanvas()
+
+    class Window:
+        _qt_viewer = QtViewer()
+
+    class Viewer:
+        canvas = CanvasModel()
+        window = Window()
+
+    logical, physical, ratio = _progressive_loading._canvas_pixel_metrics(
+        Viewer()
+    )
+    np.testing.assert_array_equal(logical, (1080, 1920))
+    np.testing.assert_array_equal(physical, (2160, 3840))
+    assert ratio == 2.0
 
 
 def test_chunk_priority_3d_orders_by_depth():
@@ -544,6 +605,209 @@ def test_upload_backpressure_pauses_and_resumes_all_channels(
     second.close()
 
 
+def test_upload_backpressure_replays_bounded_window_round_robin(
+    monkeypatch,
+):
+    class Viewer:
+        pass
+
+    viewer = Viewer()
+    viewer.layers = []
+    loaders = []
+    for _name in ('first', 'second'):
+        # Exercise the real scheduler methods without constructing a full
+        # OpenGL viewer; only the state those methods own is initialized.
+        loader = object.__new__(ProgressiveLoader)
+        loader._viewer = viewer
+        loader._closed = False
+        loader._generation = 3
+        loader._hold_until = 0.0
+        loader._pending_auto_level = None
+        loader._upload_held_batches = []
+        loader._resident_limiter = None
+        loader._get_display_node = lambda: None
+        viewer.layers.append(
+            type(
+                'LayerStub',
+                (),
+                {'metadata': {'progressive_loader': loader}},
+            )()
+        )
+        loaders.append(loader)
+
+    class Limiter:
+        def __init__(self):
+            self.pauses = 0
+            self.resumes = 0
+
+        def pause(self):
+            self.pauses += 1
+
+        def resume(self):
+            self.resumes += 1
+
+        def cancel(self):
+            pass
+
+    callbacks = []
+
+    class QueuedTimer:
+        @staticmethod
+        def singleShot(_delay, callback):
+            callbacks.append(callback)
+
+    monkeypatch.setattr(_progressive_loading, 'QTimer', QueuedTimer)
+    monkeypatch.setattr(
+        _progressive_loading,
+        'DEFAULT_UPLOAD_REPLAY_WINDOW_BYTES',
+        2,
+    )
+    monkeypatch.setattr(
+        _progressive_loading,
+        '_batch_upload_nbytes',
+        lambda _vdata, _batch: 1,
+    )
+    backlog = {'bytes': 0}
+    order = []
+
+    def handler(name):
+        def on_chunks(
+            _generation,
+            _vdata,
+            batch,
+            *,
+            _from_upload_replay=False,
+        ):
+            assert _from_upload_replay
+            order.append((name, batch))
+            # Simulate the admitted batch reaching the GLIR queue. No next
+            # replay may be scheduled until the test reports a drain.
+            backlog['bytes'] = 1
+
+        return on_chunks
+
+    first, second = loaders
+    for name, loader in zip(('first', 'second'), loaders, strict=True):
+        loader._limiter = Limiter()
+        monkeypatch.setattr(
+            loader,
+            '_upload_backlog_bytes',
+            lambda state=backlog: state['bytes'],
+        )
+        monkeypatch.setattr(loader, '_on_chunks', handler(name))
+
+    marker = object()
+    first._upload_held_batches = [
+        (first._generation - 1, marker, ['stale']),
+        (first._generation, marker, ['first-1']),
+        (first._generation, marker, ['first-2']),
+    ]
+    second._upload_held_batches = [
+        (second._generation, marker, ['second-1']),
+        (second._generation, marker, ['second-2']),
+    ]
+
+    first._engage_upload_backpressure()
+    first._release_upload_backpressure()
+    assert len(callbacks) == 1
+    assert first._limiter.resumes == 0
+    assert second._limiter.resumes == 0
+
+    for expected in (
+        [('first', ['first-1']), ('second', ['second-1'])],
+        [('first', ['first-2']), ('second', ['second-2'])],
+    ):
+        callback = callbacks.pop(0)
+        callback()
+        assert order[-2:] == expected
+        assert not callbacks
+        assert first._upload_backpressure_active()
+        backlog['bytes'] = 0
+        first._release_upload_backpressure()
+
+    assert not callbacks
+    assert not first._upload_backpressure_active()
+    assert [name for name, _batch in order] == [
+        'first',
+        'second',
+        'first',
+        'second',
+    ]
+    assert first._limiter.pauses == 1
+    assert second._limiter.pauses == 1
+    assert first._limiter.resumes == 1
+    assert second._limiter.resumes == 1
+
+    from napari.experimental import _glir_metering
+
+    for loader in loaders:
+        _glir_metering.remove_drain_callback(loader._on_uploads_drained)
+
+
+def test_cancelled_uploads_resume_without_another_camera_event(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    """The last drain can precede cancellation and release of the gate."""
+    viewer = make_napari_viewer(ndisplay=3)
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._release_level_switch()
+    monkeypatch.setattr(loader, '_upload_backlog_bytes', lambda: 0)
+    assert loader._claim_level_switch()
+    loader._upload_held_batches = [(loader._generation, object(), [])]
+    loader._engage_upload_backpressure()
+    loader._on_uploads_drained()
+    assert loader._upload_backpressure_active()
+
+    loader._cancel_active()
+    limiter = loader._make_limiter()
+    loader._limiter = limiter
+    assert not limiter._go.is_set()
+    qtbot.wait(10)
+    assert loader._upload_backpressure_active()  # gate still closed
+    assert not limiter._go.is_set()
+
+    loader._release_level_switch()
+    qtbot.waitUntil(lambda: limiter._go.is_set(), timeout=1000)
+    assert not loader._upload_backpressure_active()
+    assert not loader._upload_held_batches
+    loader.close()
+
+
+def test_resize_settle_only_requests_repaint_for_unchanged_tile(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+    monkeypatch,
+):
+    viewer = make_napari_viewer(ndisplay=3)
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._needs_final_reconcile = False
+    loader._level_switch_quiet_until = 0
+    loader._resize_pending = True
+    layer._defer_locked_tile_updates_3d = True
+    calls = []
+    monkeypatch.setattr(loader, '_apply_auto_level', lambda: True)
+    monkeypatch.setattr(loader, '_update_node', lambda: calls.append('repaint'))
+    monkeypatch.setattr(
+        loader, '_refresh', lambda **kwargs: calls.append('refresh')
+    )
+    monkeypatch.setattr(
+        layer, 'refresh', lambda **kwargs: calls.append('layer refresh')
+    )
+    loader._check()
+    assert calls == ['repaint']
+    assert not loader._resize_pending
+    assert not layer._defer_locked_tile_updates_3d
+    loader.close()
+
+
 def test_auto_level_waits_for_quiet_window(
     qtbot,
     make_napari_viewer,
@@ -659,6 +923,213 @@ def test_anisotropic_tile_extent_preserves_small_axis():
     assert 4400 <= extent[1] <= 4450
     assert extent[1] == extent[2]
     assert int(np.prod(extent, dtype=np.int64)) * 4 <= 8 * 1024**3
+def test_viewport_tile_extent_uses_wide_texture_capacity():
+    from napari.layers._scalar_field.scalar_field import (
+        _viewport_tile_extent_3d,
+    )
+
+    extent = _viewport_tile_extent_3d(
+        np.array([8, 256, 256]),
+        np.array([8, 32, 100]),
+        1.25,
+        8 * 64 * 64,
+        1,
+        16384,
+    )
+
+    # The old balanced 8x64x64 tile did not cover the 100-pixel-wide
+    # viewport even though a viewport-shaped allocation fits exactly.
+    assert np.all(extent >= [8, 32, 100])
+    assert int(np.prod(extent, dtype=np.int64)) <= 8 * 64 * 64
+
+
+def test_auto_level_accepts_wide_viewport_that_fits_texture_budget(
+    qtbot,
+    make_napari_viewer,
+    monkeypatch,
+):
+    base = da.zeros((8, 256, 256), chunks=(4, 16, 16), dtype=np.uint8)
+    levels = [base, base[:, ::2, ::2]]
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(
+        levels,
+        viewer=viewer,
+        tile_max_bytes_3d=8 * 64 * 64,
+        interval_max_bytes=8 * 64 * 64,
+        max_pixel_size_3d=0.01,
+    )
+    loader = layer.metadata['progressive_loader']
+    bbox = np.array([[0, 0, 0], [8, 32, 100]])
+    monkeypatch.setattr(loader, '_camera_bbox_level0', lambda _axes: bbox)
+
+    assert loader._zoom_target_level_3d() == 0
+    assert loader._last_lod_diagnostic['selected_target'] == 0
+    corners = layer._corners_for_locked_level(0, [0, 1, 2], bbox)
+    extent = corners[1] - corners[0] + 1
+    assert np.all(extent >= [8, 32, 100])
+    loader.close()
+
+
+def test_canvas_resize_defers_locked_tile_updates(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+):
+    viewer = make_napari_viewer()
+    viewer.dims.ndisplay = 3
+    layer = add_progressive_loading_image(
+        multiscale_3d_arrays,
+        viewer=viewer,
+    )
+    loader = layer.metadata['progressive_loader']
+
+    loader._on_canvas_resize()
+    assert loader._resize_pending
+    assert layer._defer_locked_tile_updates_3d
+    assert loader._holding
+
+    loader._debounce_timer.stop()
+    loader._level_switch_quiet_until = 0.0
+    loader._check()
+    assert not loader._resize_pending
+    assert not layer._defer_locked_tile_updates_3d
+    loader.close()
+
+
+def test_camera_quiet_window_does_not_expand_old_lod(
+    qtbot, make_napari_viewer, multiscale_3d_arrays, monkeypatch
+):
+    """Zoom-out must select its new LOD before an old-level full reslice."""
+    viewer = make_napari_viewer(ndisplay=3)
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._auto_locked = layer._locked_data_level = layer._data_level = 0
+    loader._double_buffer = False
+    loader._needs_final_reconcile = False
+    bbox = np.array([[0, 0, 0], [64, 64, 64]])
+    monkeypatch.setattr(loader, '_camera_bbox_level0', lambda _axes: bbox)
+    monkeypatch.setattr(loader, '_zoom_target_level_3d', lambda: 2)
+    monkeypatch.setattr(loader, '_serialize_level_switches', lambda: True)
+    monkeypatch.setattr(loader, '_level_switch_busy', lambda: False)
+    monkeypatch.setattr(loader, '_claim_level_switch', lambda: True)
+    monkeypatch.setattr(loader, '_ensure_resident', lambda: None)
+    monkeypatch.setattr(loader, '_start_fetch', lambda *_args: None)
+    monkeypatch.setattr(loader, '_update_node', lambda: None)
+    refreshes = []
+    monkeypatch.setattr(
+        layer, 'refresh', lambda **_kwargs: refreshes.append(layer.data_level)
+    )
+
+    loader._on_interaction()
+    loader._debounce_timer.stop()
+    # This is the draw that previously expanded L2 to 109x4448x4448
+    # (4.313 GB) before its pending L3 switch. No large allocation is
+    # necessary to test the same scalar-field reslice gate.
+    old_corners = layer.corner_pixels.copy()
+    layer._update_level_and_corners(bbox, (64, 64, 64), (0, 1, 2))
+    np.testing.assert_array_equal(layer.corner_pixels, old_corners)
+    assert refreshes == []
+    assert layer._defer_locked_tile_updates_3d
+    loader._check()
+    assert refreshes == []
+
+    loader._level_retry_timer.stop()
+    loader._level_switch_quiet_until = 0
+    loader._check()
+    assert refreshes == [2]
+    assert layer.data_level == 2
+    assert not loader._camera_retile_pending
+    assert not layer._defer_locked_tile_updates_3d
+    loader.close()
+
+
+@pytest.mark.parametrize('gesture', ['pan', 'rotate'])
+def test_same_level_camera_retiles_after_quiet(
+    qtbot, make_napari_viewer, multiscale_3d_arrays, monkeypatch, gesture
+):
+    viewer = make_napari_viewer(ndisplay=3)
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._needs_final_reconcile = False
+    old_corners = layer.corner_pixels.copy()
+    moved = old_corners + 2
+    bbox = np.array([[0, 0, 0], [64, 64, 64]])
+    monkeypatch.setattr(loader, '_apply_auto_level', lambda: True)
+    monkeypatch.setattr(loader, '_ensure_resident', lambda: None)
+    monkeypatch.setattr(loader, '_start_fetch', lambda *_args: None)
+    monkeypatch.setattr(layer, '_corners_for_locked_level', lambda *_args: moved)
+    monkeypatch.setattr(layer, '_locked_tile_moved', lambda *_args: True)
+    refreshed = []
+    monkeypatch.setattr(layer, 'refresh', lambda **_kwargs: refreshed.append(True))
+
+    def draw():
+        layer._update_level_and_corners(bbox, (64, 64, 64), (0, 1, 2))
+
+    monkeypatch.setattr(loader, '_update_node', draw)
+    if gesture == 'pan':
+        viewer.scene.camera.center = (1, 2, 3)
+    else:
+        viewer.scene.camera.angles = (10, 20, 30)
+    loader._on_interaction()
+    loader._debounce_timer.stop()
+    draw()
+    assert refreshed == []
+    np.testing.assert_array_equal(layer.corner_pixels, old_corners)
+    loader._level_switch_quiet_until = 0
+    loader._check()
+    assert refreshed == [True]
+    np.testing.assert_array_equal(layer.corner_pixels, moved)
+    assert not layer._defer_locked_tile_updates_3d
+    loader.close()
+
+
+def test_busy_lod_gate_keeps_camera_and_resize_holds(
+    qtbot, make_napari_viewer, multiscale_3d_arrays, monkeypatch
+):
+    viewer = make_napari_viewer(ndisplay=3)
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._needs_final_reconcile = False
+    loader._on_canvas_resize()
+    loader._debounce_timer.stop()
+    loader._level_switch_quiet_until = 0
+    monkeypatch.setattr(loader, '_apply_auto_level', lambda: False)
+    loader._check()
+    assert loader._resize_pending and loader._camera_retile_pending
+    assert layer._defer_locked_tile_updates_3d
+    monkeypatch.setattr(loader, '_apply_auto_level', lambda: True)
+    loader._check()
+    assert not loader._resize_pending and not loader._camera_retile_pending
+    assert not layer._defer_locked_tile_updates_3d
+    loader.close()
+
+
+@pytest.mark.parametrize('release', ['hidden', 'user_lock', '2d', 'close'])
+def test_camera_retile_hold_released_on_ownership_change(
+    qtbot, make_napari_viewer, multiscale_3d_arrays, release
+):
+    viewer = make_napari_viewer(ndisplay=3)
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._on_interaction()
+    assert layer._defer_locked_tile_updates_3d
+    if release == 'hidden':
+        layer.visible = False
+    elif release == 'user_lock':
+        layer.locked_data_level = (layer.data_level + 1) % 3
+    elif release == '2d':
+        viewer.dims.ndisplay = 2
+        loader._check()
+    else:
+        loader.close()
+    assert not layer._defer_locked_tile_updates_3d
+    assert not loader._camera_retile_pending
+    loader.close()
 
 
 def test_auto_level_uses_anisotropic_tile_capacity(
@@ -1010,6 +1481,17 @@ def test_corners_for_locked_level_subvolume(
     np.testing.assert_array_equal(extent[list(displayed)], 32)
     center = corners.mean(axis=0)[list(displayed)]
     np.testing.assert_allclose(center, 39.5, atol=1)
+
+    # Rotation changes fetch priority, not the tile's viewport-centered
+    # coverage. The former near-face bias moved this tile by 35% of its
+    # extent and excluded the opposite side of the screen.
+    rotated = layer._corners_for_locked_level(
+        0,
+        displayed,
+        bbox,
+        view_direction=np.array([0.0, 1.0, 0.0]),
+    )
+    np.testing.assert_array_equal(rotated, corners)
 
     # small level: unaffected
     corners = layer._corners_for_locked_level(2, displayed, bbox)

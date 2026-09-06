@@ -107,6 +107,22 @@ PROGRESS_MIN_CHUNKS = 16
 #: a full level late. The guard still protects against pathological
 #: chunkings (deep pyramids with tiny chunks).
 DEFAULT_MAX_CHUNKS_PER_PASS = 1024
+#: Largest contiguous region prepared for one texture-patch callback. The
+#: batch timer alone is not a memory bound: a fast RAM-backed source can
+#: collect spatially distant chunks whose union spans a multi-GiB tile.
+DEFAULT_PACKED_BATCH_MAX_BYTES = 256 * 1024**2
+#: Maximum ratio between a batch's upload box and its completed chunks.
+#: This preserves useful GL-call coalescing without re-uploading large gaps.
+DEFAULT_PACKED_BATCH_MAX_AMPLIFICATION = 2.0
+#: Maximum texture-patch data admitted after one upload-drain notification.
+#: One-batch-at-a-time replay is safe but ties throughput to the canvas frame
+#: rate (about 8 batches/s through Xpra in the large-volume viewer).  A bounded
+#: byte window keeps the queue small while amortizing each Qt/GLIR drain round.
+DEFAULT_UPLOAD_REPLAY_WINDOW_BYTES = 256 * 1024**2
+#: Screen-space LOD hysteresis.  A coarser level must be comfortably below
+#: the pixel-size limit before replacing the current level; zooming in still
+#: switches as soon as the current level exceeds the configured limit.
+DEFAULT_LOD_HYSTERESIS_FRACTION = 0.2
 #: Maximum size of a 3D sub-volume tile, in bytes. Full-tile GPU uploads
 #: (pass start/end) block the GUI for roughly size / 125 MB/s on slow GL
 #: drivers, so this is deliberately much smaller than the memory budget.
@@ -353,10 +369,32 @@ def _chunk_id(chunk_key: tuple[slice, ...]) -> tuple[tuple[int, int], ...]:
 
 def _apply_chunk(vdata: VirtualData, chunk_key, chunk) -> None:
     """Write a fetched chunk into *vdata* and record its provenance."""
-    vdata.set_offset(chunk_key, chunk)
-    cid = _chunk_id(chunk_key)
-    vdata.loaded_chunks.add(cid)
-    vdata.chunk_source[cid] = vdata.scale_level
+    chunk = np.asarray(chunk)
+    with vdata.lock:
+        # Keep set_offset's general clipping semantics, but never publish a
+        # clipped/failed write as a complete resident chunk. The outer RLock
+        # prevents retile from separating this write from its bookkeeping.
+        vdata.set_offset(chunk_key, chunk)
+        cid = _chunk_id(chunk_key)
+        if (
+            vdata._min_coord is None
+            or len(cid) != vdata.ndim
+            or chunk.shape != tuple(stop - start for start, stop in cid)
+        ):
+            return
+        for axis, (start, stop) in enumerate(cid):
+            if not vdata._min_coord[axis] <= start < stop <= vdata._max_coord[axis]:
+                return
+            bounds = vdata._boundaries[axis]
+            index = int(np.searchsorted(bounds, start))
+            if (
+                index >= len(bounds) - 1
+                or bounds[index] != start
+                or bounds[index + 1] != stop
+            ):
+                return
+        vdata.loaded_chunks.add(cid)
+        vdata.chunk_source[cid] = vdata.scale_level
 
 
 def _pack_upload_block(vdata: VirtualData, keys) -> tuple | None:
@@ -456,6 +494,97 @@ def _key_nbytes(chunk_key: tuple[slice, ...], itemsize: int) -> int:
     for s in chunk_key:
         n *= max(0, int(s.stop) - int(s.start))
     return n
+
+
+def _oriented_camera_half_extent(
+    view_direction,
+    up_direction,
+    half_screen_world,
+    layer_scale,
+    depth_fraction: float = 0.3,
+) -> np.ndarray:
+    """Axis-aligned data extent of an orthographic camera box.
+
+    The screen square is spanned by the camera's right and up vectors; a
+    smaller depth component keeps the streamed volume bounded.  Taking the
+    absolute vector sum gives the exact AABB of that oriented box for layers
+    whose world transform is scale-only (the common large-TIFF case).
+    """
+    view = np.asarray(view_direction, dtype=float)[-3:]
+    up = np.asarray(up_direction, dtype=float)[-3:]
+    scale = np.asarray(layer_scale, dtype=float)[-3:]
+    screen = np.asarray(half_screen_world, dtype=float)
+    if screen.ndim == 0:
+        half_height = half_width = float(screen)
+    else:
+        half_height, half_width = (float(v) for v in screen[-2:])
+    fallback = np.full(3, max(half_height, half_width)) / np.maximum(
+        scale, 1e-12
+    )
+    if (
+        view.shape != (3,)
+        or up.shape != (3,)
+        or not np.all(np.isfinite(view))
+        or not np.all(np.isfinite(up))
+    ):
+        return fallback
+    view_norm = np.linalg.norm(view)
+    if view_norm < 1e-12:
+        return fallback
+    view = view / view_norm
+    right = np.cross(view, up)
+    right_norm = np.linalg.norm(right)
+    if right_norm < 1e-12:
+        return fallback
+    right = right / right_norm
+    up = np.cross(right, view)
+    up /= np.maximum(np.linalg.norm(up), 1e-12)
+    half_world = (
+        half_width * np.abs(right)
+        + half_height * np.abs(up)
+        + float(depth_fraction)
+        * max(half_height, half_width)
+        * np.abs(view)
+    )
+    return half_world / np.maximum(scale, 1e-12)
+
+
+def _canvas_pixel_metrics(viewer) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return logical ``(h, w)``, physical ``(h, w)`` and pixel ratio."""
+    logical = np.asarray(viewer.canvas.size, dtype=float)[-2:]
+    physical = np.array(logical, copy=True)
+    with contextlib.suppress(AttributeError, RuntimeError, TypeError):
+        canvas = viewer.window._qt_viewer.canvas._scene_canvas
+        # Vispy follows width, height; napari's model follows NumPy h, w.
+        candidate = np.asarray(canvas.physical_size, dtype=float)[-2:][::-1]
+        if np.all(np.isfinite(candidate)) and np.all(candidate > 0):
+            physical = candidate
+    ratio = physical / np.maximum(logical, 1.0)
+    finite = ratio[np.isfinite(ratio) & (ratio > 0)]
+    pixel_ratio = float(np.max(finite)) if finite.size else 1.0
+    return logical, physical, pixel_ratio
+
+
+def _camera_screen_basis(view_direction, up_direction):
+    """Return normalized ``(right, up, view)`` vectors, or ``None``."""
+    view = np.asarray(view_direction, dtype=float)[-3:]
+    up = np.asarray(up_direction, dtype=float)[-3:]
+    if view.shape != (3,) or up.shape != (3,):
+        return None
+    if not np.all(np.isfinite(view)) or not np.all(np.isfinite(up)):
+        return None
+    view_norm = np.linalg.norm(view)
+    if view_norm < 1e-12:
+        return None
+    view = view / view_norm
+    right = np.cross(view, up)
+    right_norm = np.linalg.norm(right)
+    if right_norm < 1e-12:
+        return None
+    right = right / right_norm
+    up = np.cross(right, view)
+    up /= np.maximum(np.linalg.norm(up), 1e-12)
+    return right, up, view
 
 
 class _FetchRateLimiter:
@@ -794,6 +923,9 @@ class ProgressiveLoader:
         self._level_switch_claimed = False
         self._level_switch_staged = False
         self._upload_held_batches: list[tuple] = []
+        self._progressive_present_retry_scheduled = False
+        self._resize_pending = False
+        self._camera_retile_pending = False
         # True while the user has pinned an explicit level in the
         # resolution selector; suspends 3D auto level selection.
         self._user_locked = layer.locked_data_level is not None
@@ -905,6 +1037,7 @@ class ProgressiveLoader:
         # a press/wheel precedes the first camera event by one event,
         # so the fetch workers pause before the gesture needs the GIL
         self._canvas_events = []
+        self._canvas_resize_event = None
         with contextlib.suppress(AttributeError):  # headless ViewerModel
             canvas_events = viewer.window._qt_viewer.canvas.events
             for name in ('mouse_press', 'mouse_wheel'):
@@ -915,6 +1048,10 @@ class ProgressiveLoader:
                     # the paused workers once it settles
                     emitter.connect(self._debounced_check)
                     self._canvas_events.append(emitter)
+            resize = getattr(canvas_events, 'resize', None)
+            if resize is not None:
+                resize.connect(self._on_canvas_resize)
+                self._canvas_resize_event = resize
 
         # 2D multiscale slicing caches a one-time materialization of the
         # thumbnail (coarsest) level, which would freeze this layer's
@@ -1014,6 +1151,12 @@ class ProgressiveLoader:
             'camera_zoom': float(viewer.scene.camera.zoom),
             'camera_center': np.asarray(viewer.scene.camera.center).tolist(),
             'camera_angles': np.asarray(viewer.scene.camera.angles).tolist(),
+            'camera_view_direction': np.asarray(
+                viewer.scene.camera.view_direction
+            ).tolist(),
+            'camera_up_direction': np.asarray(
+                viewer.scene.camera.up_direction
+            ).tolist(),
             'canvas_size': [int(size) for size in viewer.canvas.size],
             'layer_scale': np.asarray(layer.scale).tolist(),
             'scale_factors': [
@@ -1185,6 +1328,12 @@ class ProgressiveLoader:
             with contextlib.suppress(Exception):
                 emitter.disconnect(self._debounced_check)
         self._canvas_events = []
+        if self._canvas_resize_event is not None:
+            with contextlib.suppress(Exception):
+                self._canvas_resize_event.disconnect(self._on_canvas_resize)
+        self._canvas_resize_event = None
+        with contextlib.suppress(AttributeError):
+            self._layer._defer_locked_tile_updates_3d = False
         with contextlib.suppress(ValueError, TypeError, RuntimeError):
             self._viewer.layers.events.removed.disconnect(
                 self._on_layer_removed,
@@ -1392,13 +1541,13 @@ class ProgressiveLoader:
     def _zoom_target_level_3d(self) -> int:
         """Pick the 3D data level appropriate for the current camera zoom.
 
-        Chooses the coarsest level whose voxels project to at most
-        ``max_pixel_size_3d`` screen pixels (so the displayed resolution
-        roughly matches the screen, like napari's 2D level selection),
-        then falls back to coarser levels until the visible volume fits
-        the memory budget. A camera that is not yet initialized (zoom of
-        zero, NaN, or inf — e.g. before the window is first shown)
-        selects the coarsest level.
+        Chooses the coarsest level whose *projected* voxels fit the physical
+        framebuffer pixel budget.  Projection removes the camera-depth
+        component, and the Qt/Vispy device-pixel ratio makes a 4K/Retina
+        framebuffer request finer data than a lower-resolution framebuffer
+        at the same world-space field of view.  A hysteresis band prevents
+        L2/L3 flapping near the boundary.  Hardware texture/chunk budgets are
+        still authoritative and may force a coarser result.
         """
         layer = self._layer
         if self._viewer is None:
@@ -1410,12 +1559,21 @@ class ProgressiveLoader:
         if not np.isfinite(zoom) or zoom <= 0:
             return n_levels - 1
 
-        # screen pixels per level-0 data pixel (layer scale maps data to
-        # world; zoom maps world to screen)
-        layer_scale = float(
-            np.max(np.take(np.asarray(layer.scale), displayed)),
+        logical_size, physical_size, pixel_ratio = _canvas_pixel_metrics(
+            self._viewer
         )
-        data_zoom = zoom * layer_scale
+        layer_scale = np.take(
+            np.asarray(layer.scale, dtype=float), displayed
+        )
+        basis = _camera_screen_basis(
+            self._viewer.scene.camera.view_direction,
+            self._viewer.scene.camera.up_direction,
+        )
+        if basis is None:
+            projection = np.ones(len(displayed), dtype=float)
+        else:
+            right, up, _view = basis
+            projection = np.sqrt(right**2 + up**2)[-len(displayed) :]
 
         target = 0
         for level in range(n_levels - 1, -1, -1):
@@ -1441,8 +1599,13 @@ class ProgressiveLoader:
                 np.asarray(vdata.shape, dtype=np.int64),
                 displayed,
             )
-            tile_extent = self._level_tile_extent_3d(level, displayed)
-            extent = np.minimum(level_extent, tile_extent)
+            corners = layer._corners_for_locked_level(
+                level,
+                displayed,
+                bbox,
+                layer._view_direction_data(displayed),
+            )
+            extent = corners[1, displayed] - corners[0, displayed] + 1
             if bbox is not None:
                 downsample = np.take(
                     np.asarray(self._data._scale_factors[level]),
@@ -1455,17 +1618,18 @@ class ProgressiveLoader:
                     np.maximum(view_extent, 1),
                     level_extent,
                 )
-                if np.any(visible > tile_extent):
-                    # the tile cap cannot cover the canvas at this
-                    # level: a finer-but-partial tile reads as the
-                    # volume shrinking while you zoom in — coverage
-                    # beats sharpness, prefer the next coarser level.
-                    # NOTE feasibility uses the bare visible footprint:
-                    # requiring the pan-slack margin too held levels
-                    # back a full step (resolution arrived ~2x late);
-                    # instead the slack below shrinks to whatever fits
-                    # under the cap near the switch boundary and grows
-                    # back as zooming shrinks the footprint
+                if np.any(visible > extent):
+                    # The viewport-shaped tile still cannot cover the
+                    # canvas at this level. A finer-but-partial volume
+                    # reads as geometry shrinking, so coverage wins.
+                    rejected.append(
+                        {
+                            'level': int(level),
+                            'reason': 'viewport_exceeds_texture_tile',
+                            'visible_extent': visible.tolist(),
+                            'tile_extent': extent.tolist(),
+                        }
+                    )
                     continue
                 wanted = np.minimum(
                     np.ceil(visible * self._tile_margin_3d),
@@ -1485,7 +1649,37 @@ class ProgressiveLoader:
                 nbytes <= self._interval_max_bytes
                 and n_chunks <= self._max_chunks_per_pass
             ):
+                self._last_lod_diagnostic = {
+                    'logical_canvas_size': logical_size.astype(int).tolist(),
+                    'physical_canvas_size': physical_size.astype(int).tolist(),
+                    'device_pixel_ratio': float(pixel_ratio),
+                    'projected_pixel_sizes': pixel_sizes,
+                    'pixel_target': int(pixel_target),
+                    'selected_target': int(level),
+                    'rejected': rejected,
+                }
                 return level
+            rejected.append(
+                {
+                    'level': int(level),
+                    'reason': (
+                        'interval_bytes'
+                        if nbytes > self._interval_max_bytes
+                        else 'chunk_count'
+                    ),
+                    'bytes': int(nbytes),
+                    'chunks': int(n_chunks),
+                }
+            )
+        self._last_lod_diagnostic = {
+            'logical_canvas_size': logical_size.astype(int).tolist(),
+            'physical_canvas_size': physical_size.astype(int).tolist(),
+            'device_pixel_ratio': float(pixel_ratio),
+            'projected_pixel_sizes': pixel_sizes,
+            'pixel_target': int(pixel_target),
+            'selected_target': int(n_levels - 1),
+            'rejected': rejected,
+        }
         return n_levels - 1
 
     def _level_tile_extent_3d(
@@ -1520,6 +1714,18 @@ class ProgressiveLoader:
         ):
             self._layer._progressive_bbox_provider_3d = None
 
+    def _draw_bbox_level0(self, displayed_axes) -> np.ndarray | None:
+        """Authoritative draw bbox only while this loader owns 3D Auto."""
+        if (
+            self._closed
+            or not self._auto_level_3d
+            or self._user_locked
+            or self._viewer.dims.ndisplay != 3
+            or self._auto_locked is None
+            or self._layer.locked_data_level != self._auto_locked
+        ):
+            return None
+        return self._camera_bbox_level0(displayed_axes)
 
     def _camera_bbox_level0(self, displayed_axes) -> np.ndarray | None:
         """Approximate visible bbox around the camera, in level-0 coords.
@@ -1550,36 +1756,37 @@ class ProgressiveLoader:
             return None
         zoom = float(camera.zoom)
         try:
-            canvas_size = max(self._viewer.canvas.size)
+            canvas_size = np.asarray(
+                self._viewer.canvas.size, dtype=float
+            )[-2:]
         except Exception:  # pragma: no cover - headless  # noqa: BLE001
-            canvas_size = 800
-        if not np.isfinite(zoom) or zoom <= 0 or canvas_size <= 0:
+            canvas_size = np.asarray((800.0, 800.0))
+        if (
+            not np.isfinite(zoom)
+            or zoom <= 0
+            or not np.all(np.isfinite(canvas_size))
+            or np.any(canvas_size <= 0)
+        ):
             return np.stack([center, center])
         layer_scale = np.take(
             np.asarray(self._layer.scale, dtype=float),
             list(displayed_axes),
         )
-        screen_half = (canvas_size / zoom) / 2 / np.maximum(layer_scale, 1e-12)
-        # In 3D, project the view direction onto data axes and shrink
-        # the depth axis so the bbox tracks the rotated frustum instead
-        # of always being a uniform cube.
-        half_extent = screen_half.copy()
+        half_screen_world = (canvas_size / zoom) / 2
+        half_extent = np.full(
+            len(displayed_axes), float(np.max(half_screen_world))
+        ) / np.maximum(layer_scale, 1e-12)
+        # In 3D, form the actual AABB of the camera-aligned screen plane plus
+        # a bounded depth slab.  The old per-axis shrink never accounted for
+        # the right/up vectors: after rotation it could exclude screen
+        # corners and make the loader fetch a visibly wrong chunk region.
         if self._viewer.dims.ndisplay == 3:
             try:
-                view_dir_world = np.asarray(
-                    camera.view_direction, dtype=float
-                )[-len(displayed_axes) :]
-                view_dir_data = np.abs(view_dir_world) / np.maximum(
-                    layer_scale, 1e-12
-                )
-                view_dir_data /= np.maximum(
-                    np.linalg.norm(view_dir_data), 1e-12
-                )
-                # screen-plane axes get full extent; depth axis gets a
-                # fraction proportional to its alignment with view dir
-                depth_fraction = np.maximum(view_dir_data, 0.1)
-                half_extent = screen_half * np.maximum(
-                    1.0 - 0.7 * depth_fraction, 0.3
+                half_extent = _oriented_camera_half_extent(
+                    camera.view_direction,
+                    camera.up_direction,
+                    half_screen_world,
+                    layer_scale,
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -1739,7 +1946,15 @@ class ProgressiveLoader:
             _glir_metering.add_drain_callback(loader._on_uploads_drained)
 
     def _release_upload_backpressure(self) -> None:
-        """Resume producers and replay CPU-side batches after GLIR drains."""
+        """Replay a bounded byte window after GLIR drains.
+
+        Backpressure is viewer-wide because every visible layer shares one
+        OpenGL command queue.  Keep all producers paused while held batches
+        exist and admit at most ``DEFAULT_UPLOAD_REPLAY_WINDOW_BYTES`` per
+        drain round, rotating across layers.  One batch per round needlessly
+        caps throughput at the canvas frame rate; replaying every held batch
+        recreates a multi-GiB backlog before the canvas can draw.
+        """
         viewer = self._viewer
         if (
             viewer is None
@@ -1773,7 +1988,7 @@ class ProgressiveLoader:
                 )
 
     def _apply_auto_level(self) -> bool:
-        """Drive the layer's data level from zoom while in 3D Auto mode.
+        """Commit the level and tile together while in 3D Auto mode.
 
         Writes ``layer._locked_data_level`` directly (not the public
         setter) so no ``locked_data_level`` event is emitted and the
@@ -1821,12 +2036,12 @@ class ProgressiveLoader:
         # Stop the old producer before waiting. This bounds the queue at the
         # one texture transaction already in flight instead of continuing to
         # add chunk patches for a level the camera no longer requests.
-        if not at_target:
+        if not unchanged:
             self._cancel_active()
         serialize = self._serialize_level_switches()
         if serialize and self._level_switch_busy():
             return self._defer_auto_level(target)
-        if at_target:
+        if unchanged:
             self._pending_auto_level = None
             self._release_level_switch()
             return True
@@ -1839,15 +2054,7 @@ class ProgressiveLoader:
         self._auto_locked = target
         layer._locked_data_level = target
         layer._data_level = target
-        # Mirror the corner_pixels update of the locked_data_level setter,
-        # centering any sub-volume tile on the camera.
-        view_dir = layer._view_direction_data(displayed_axes)
-        layer.corner_pixels = layer._corners_for_locked_level(
-            target,
-            displayed_axes,
-            camera_bbox,
-            view_dir,
-        )
+        layer.corner_pixels = target_corners
         # Prepare the new level's interval cheaply (carry-over + zeros)
         # BEFORE napari re-slices.  Do not gather the multi-GiB backdrop on
         # the Qt thread here: the double buffer keeps the previous texture on
@@ -1860,21 +2067,6 @@ class ProgressiveLoader:
                 min_coord,
                 max_coord,
             )
-        # Attach the double buffer BEFORE the level-switch re-slice: the
-        # FIRST switch of a session otherwise goes through vanilla
-        # set_data, where the node matrix applies instantly while the
-        # metered content upload lands frames later — old content under
-        # the new transform, a one-time visible jump.
-        if self._double_buffer and self._viewer.dims.ndisplay == 3:
-            node = self._get_display_node()
-            if (
-                node is not None
-                and getattr(node, '_texture', None) is not None
-            ):
-                with contextlib.suppress(Exception):
-                    dbuf = self._ensure_dbuf(node)
-                    if dbuf is not None:
-                        dbuf.hold_presents()
         layer.refresh(extent=False)
         return True
 
@@ -1928,6 +2120,21 @@ class ProgressiveLoader:
             return
         now = time.monotonic()
         self._level_switch_quiet_until = now + self._level_switch_quiet_s
+        if (
+            self._auto_level_3d
+            and not self._user_locked
+            and self._viewer.dims.ndisplay == 3
+        ):
+            # A zoom-out draw can otherwise expand the OLD fine-level ROI
+            # before the quiet timer selects its coarser replacement. That
+            # stages a multi-GiB full upload which is obsolete immediately.
+            # Keep its geometry until _check can commit the final level;
+            # same-level pans/rotations retile when this hold is released.
+            self._camera_retile_pending = True
+            self._layer._defer_locked_tile_updates_3d = True
+            self._debounced_check(event)
+        if not self._interaction_hold:
+            return
         first = not self._holding
         self._hold_until = now + self._hold_s
         if first:
@@ -1939,6 +2146,20 @@ class ProgressiveLoader:
 
         if _glir_metering.is_installed():
             _glir_metering.hold_uploads_until(self._hold_until)
+    def _on_canvas_resize(self, event=None) -> None:
+        """Coalesce transient Qt canvas sizes into one final 3D retile."""
+        if self._closed:
+            return
+        self._resize_pending = True
+        self._layer._defer_locked_tile_updates_3d = True
+        self._on_interaction(event)
+        self._debounced_check(event)
+
+    def _clear_deferred_tile_updates(self) -> None:
+        """Release both geometry holds once their shared view is resolved."""
+        self._resize_pending = False
+        self._camera_retile_pending = False
+        self._layer._defer_locked_tile_updates_3d = False
 
     def _on_dims_step_change(self, event=None) -> None:
         """Handle a non-displayed dimension change (e.g. time step).
@@ -2106,6 +2327,7 @@ class ProgressiveLoader:
             )
             return
         layer = self._layer
+        retile_pending = self._resize_pending or self._camera_retile_pending
         if not layer.visible:
             self._end_hold()
             self._cancel_active()
@@ -2121,6 +2343,13 @@ class ProgressiveLoader:
             # latest target was recorded, so do not start another fetch pass
             # until the upload-drain callback re-enters this check.
             return
+        if retile_pending:
+            self._clear_deferred_tile_updates()
+            if self._viewer.dims.ndisplay == 3:
+                # The draw path recorded the final viewport bbox while tile
+                # updates were frozen. Repaint once so it applies that brick
+                # instead of every intermediate camera/resize geometry.
+                self._update_node()
         self._ensure_resident()
         level = int(layer.data_level)
         self._ensure_renderable_corners_3d(level)

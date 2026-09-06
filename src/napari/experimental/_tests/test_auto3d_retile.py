@@ -1,3 +1,17 @@
+"""Same-level camera changes must use the progressive texture transaction."""
+
+import weakref
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from napari.components import Dims
+from napari.experimental._progressive_loading import ProgressiveLoader
+from napari.experimental._virtual_data import MultiScaleVirtualData
+from napari.layers import Image
+
+
 @pytest.fixture
 def transaction(monkeypatch):
     """Use real tile geometry, with allocation/presentation recorded in order."""
@@ -88,3 +102,96 @@ def transaction(monkeypatch):
     return state
 
 
+@pytest.mark.parametrize('gesture', ['pan', 'rotation'])
+def test_same_level_retile_allocates_before_geometry_changes(transaction, gesture):
+    state = transaction
+    if gesture == 'pan':
+        state.bbox += [0, 80, 64]
+    else:
+        state.bbox = np.array([[0, 32, 16], [8, 96, 112]])
+    expected = state.layer._corners_for_locked_level(0, [0, 1, 2], state.bbox)
+    assert state.layer._locked_tile_moved(expected, [0, 1, 2])
+
+    assert state.loader._apply_auto_level()
+
+    assert [call[0] for call in state.calls] == [
+        'cancel', 'prepare', 'allocate', 'hold', 'interval', 'refresh'
+    ]
+    np.testing.assert_array_equal(state.calls[1][1], state.old_corners)
+    np.testing.assert_array_equal(state.layer.corner_pixels, expected)
+    assert state.layer.data_level == state.loader._auto_locked == 0
+    assert state.fallback['origin'] == tuple(state.old_corners[0])
+    assert state.target_descriptor['origin'] == tuple(expected[0])
+    assert state.target_descriptor['shape'] == tuple(expected[1] - expected[0] + 1)
+    assert state.fallback['scale_factor'] == state.target_descriptor['scale_factor']
+
+    state.calls.clear()
+    assert state.loader._apply_auto_level()
+    assert state.calls == [], 'The committed tile must not be allocated twice'
+
+
+def test_small_same_level_motion_preserves_hysteresis(transaction):
+    state = transaction
+    state.bbox += [0, 3, 4]
+    assert state.loader._apply_auto_level()
+    assert state.calls == []
+    np.testing.assert_array_equal(state.layer.corner_pixels, state.old_corners)
+
+
+@pytest.mark.parametrize('gate', ['busy', 'another_owner'])
+def test_pending_retile_uses_latest_camera_after_gate(transaction, gate):
+    state = transaction
+    state.bbox += [0, 40, 40]
+    state.busy = gate == 'busy'
+    state.claim = gate != 'another_owner'
+    assert not state.loader._apply_auto_level()
+    assert state.loader._pending_auto_level == 0
+    np.testing.assert_array_equal(state.layer.corner_pixels, state.old_corners)
+    assert not any(call[0] in {'allocate', 'refresh'} for call in state.calls)
+
+    state.bbox += [0, 48, 64]
+    expected = state.layer._corners_for_locked_level(0, [0, 1, 2], state.bbox)
+    state.busy = False
+    state.claim = True
+    assert state.loader._apply_auto_level()
+    assert state.loader._pending_auto_level is None
+    assert sum(call[0] == 'allocate' for call in state.calls) == 1
+    np.testing.assert_array_equal(state.layer.corner_pixels, expected)
+
+
+def test_cancelled_pan_back_to_original_region_does_not_retile(transaction):
+    state = transaction
+    original = state.bbox.copy()
+    state.bbox += [0, 64, 64]
+    state.busy = True
+    assert not state.loader._apply_auto_level()
+    state.calls.clear()
+    state.bbox = original
+    state.busy = False
+    assert state.loader._apply_auto_level()
+    assert state.loader._pending_auto_level is None
+    assert state.calls == [('release',)]
+    np.testing.assert_array_equal(state.layer.corner_pixels, state.old_corners)
+
+
+@pytest.mark.parametrize('inactive', ['2d', 'user_locked', 'disabled'])
+def test_non_auto_modes_do_not_take_over_retile(transaction, inactive):
+    state = transaction
+    state.bbox += [0, 64, 64]
+    if inactive == '2d':
+        state.loader._viewer.dims.ndisplay = 2
+    elif inactive == 'user_locked':
+        state.loader._user_locked = True
+    else:
+        state.loader._auto_level_3d = False
+    assert state.loader._apply_auto_level()
+    assert not any(call[0] in {'prepare', 'allocate', 'refresh'} for call in state.calls)
+    np.testing.assert_array_equal(state.layer.corner_pixels, state.old_corners)
+
+
+def test_missing_gl_node_retains_ordinary_retile_fallback(transaction):
+    state = transaction
+    state.bbox += [0, 64, 64]
+    state.loader._get_display_node = lambda: None
+    assert state.loader._apply_auto_level()
+    assert [call[0] for call in state.calls] == ['cancel', 'interval', 'refresh']
