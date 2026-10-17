@@ -153,3 +153,67 @@ def test_cancelling_partial_target_restores_stable_front_descriptor(buffer):
     assert buffer._node._texture is old_front
     assert buffer._stable_descriptor is old_descriptor
     assert buffer._progressive_transition is None
+
+
+def test_superseded_same_shape_progressive_reshape_reuses_target_texture(
+    buffer,
+):
+    old_front = buffer._front
+    superseded_target = _texture((2, 3, 4))
+    superseded_target.delete = Mock()
+    buffer._back = superseded_target
+    buffer._progressive_transition = {
+        'fallback': buffer._stable_descriptor,
+        'target': _descriptor((0, 80, 64), (2, 3, 4)),
+        'fallback_matrix': np.eye(4),
+    }
+    buffer._residency_texture = None
+    buffer._node.disable_progressive_texture = Mock()
+    buffer._make_texture_for = Mock(
+        side_effect=AssertionError('should reuse retained target texture')
+    )
+    buffer._new_residency_texture = Mock(
+        return_value=(
+            SimpleNamespace(delete=Mock()),
+            np.zeros((1, 1, 1), dtype=np.uint8),
+            (0, 0, 0),
+            (1, 1, 1),
+        )
+    )
+
+    assert buffer.prepare_progressive_reshape(
+        _descriptor((0, 16, 16), (2, 3, 4)),
+        _descriptor((0, 160, 128), (2, 3, 4)),
+    )
+    assert buffer._retained_progressive_target is superseded_target
+    superseded_target.delete.assert_not_called()
+
+    assert buffer.start_progressive_reshape(
+        (2, 3, 4), np.uint16, clim=(0, 2000)
+    )
+    assert buffer._back is superseded_target
+    assert buffer._retained_progressive_target is None
+    assert buffer._front is old_front
+
+
+def test_superseded_different_shape_progressive_reshape_deletes_old_target(
+    buffer,
+):
+    superseded_target = _texture((2, 3, 4))
+    superseded_target.delete = Mock()
+    buffer._back = superseded_target
+    buffer._progressive_transition = {
+        'fallback': buffer._stable_descriptor,
+        'target': _descriptor((0, 80, 64), (2, 3, 4)),
+        'fallback_matrix': np.eye(4),
+    }
+    buffer._residency_texture = None
+    buffer._node.disable_progressive_texture = Mock()
+
+    assert buffer.prepare_progressive_reshape(
+        _descriptor((0, 16, 16), (2, 3, 4)),
+        _descriptor((0, 160, 128), (4, 5, 6)),
+    )
+    assert buffer._retained_progressive_target is None
+    superseded_target.delete.assert_called_once_with()
+

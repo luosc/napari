@@ -367,9 +367,24 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         self._residency_texture = None
         self._residency_cpu = None
         self._stable_descriptor = None
+        self._retained_progressive_target = None
         self._progressive_prepare_count = 0
         self._progressive_activation_count = 0
         self._progressive_resident_chunks = 0
+
+    def _discard_retained_progressive_target(self) -> None:
+        tex, self._retained_progressive_target = (
+            getattr(self, '_retained_progressive_target', None),
+            None,
+        )
+        if (
+            tex is not None
+            and tex is not self._front
+            and tex is not self._back
+        ):
+            self._discard_texture_uploads(tex)
+            with contextlib.suppress(Exception):
+                tex.delete()
 
     # -- construction helpers --
 
@@ -511,7 +526,12 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         if len(target['shape']) != 3 or len(fallback['shape']) != 3:
             return False
         if self.progressive_active:
-            self._cancel_progressive_reshape()
+            target_shape = tuple(int(v) for v in target['shape'][:3])
+            self._cancel_progressive_reshape(
+                retain_target_shape=target_shape,
+            )
+        else:
+            self._discard_retained_progressive_target()
         if self._stable_descriptor is None:
             self._stable_descriptor = {
                 key: tuple(float(v) for v in fallback[key])
@@ -557,11 +577,29 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
             return False
         node = self._node
         self._begin_transform_hold()
-        new_back = self._make_texture_for(node, shape, dtype)
+        retained = getattr(self, '_retained_progressive_target', None)
+        self._retained_progressive_target = None
+        if (
+            retained is not None
+            and retained is not self._front
+            and self._pool_key(
+                retained.shape,
+                getattr(retained, '_data_dtype', None) or dtype,
+            )
+            == self._pool_key(shape, dtype)
+        ):
+            self._discard_texture_uploads(retained)
+            new_back = self._sync_aux_state(retained)
+        else:
+            if retained is not None and retained is not self._front:
+                self._discard_texture_uploads(retained)
+                with contextlib.suppress(Exception):
+                    retained.delete()
+            new_back = self._make_texture_for(node, shape, dtype)
         if clim is not None:
             new_back.set_clim(clim)
         old_back = self._back
-        if old_back is not self._front:
+        if old_back is not self._front and old_back is not new_back:
             self._discard_texture_uploads(old_back)
             with contextlib.suppress(Exception):
                 old_back.delete()
@@ -606,8 +644,13 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         transition['seeded_full'] = True
         return True
 
-    def _cancel_progressive_reshape(self) -> None:
+    def _cancel_progressive_reshape(
+        self,
+        *,
+        retain_target_shape: tuple[int, ...] | None = None,
+    ) -> None:
         """Return to the last fully valid texture after a superseded LOD."""
+        self._discard_retained_progressive_target()
         transition = self._progressive_transition
         if transition is None:
             self._progressive_pending = None
@@ -631,8 +674,15 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         target = self._back
         if target is not self._front:
             self._discard_texture_uploads(target)
-            with contextlib.suppress(Exception):
-                target.delete()
+            if (
+                retain_target_shape is not None
+                and tuple(int(v) for v in target.shape[:3])
+                == retain_target_shape
+            ):
+                self._retained_progressive_target = target
+            else:
+                with contextlib.suppress(Exception):
+                    target.delete()
         if self._residency_texture is not None:
             self._discard_texture_uploads(self._residency_texture)
             with contextlib.suppress(Exception):
@@ -946,6 +996,7 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         # Large retired LODs must release VRAM immediately.  Keeping them in
         # the generic texture pool defeats the single-buffer transition and
         # is especially costly with two visible 8+ GiB channels.
+        self._discard_retained_progressive_target()
         self._discard_texture_uploads(old_front)
         with contextlib.suppress(Exception):
             old_front.delete()
@@ -1168,6 +1219,7 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         """
         if self.progressive_active:
             self._cancel_progressive_reshape()
+        self._discard_retained_progressive_target()
         self.detach_set_data()
         with contextlib.suppress(Exception):
             self._apply_pending_transform()
