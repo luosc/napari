@@ -2408,6 +2408,7 @@ class ProgressiveLoader:
         self._pending_auto_level = None
         old_level = int(layer.data_level)
         old_corners = np.array(layer.corner_pixels, copy=True)
+        progressive_active = False
         # Attach and describe the transition while the old texture, level and
         # node transform are still authoritative.  The subsequent set_data
         # callback allocates only the empty target texture; the old texture
@@ -2434,6 +2435,9 @@ class ProgressiveLoader:
                                 clim=getattr(node._texture, 'clim', None),
                             )
                         dbuf.hold_presents()
+                        progressive_active = bool(
+                            getattr(dbuf, 'progressive_active', False)
+                        )
 
         self._auto_locked = target
         layer._locked_data_level = target
@@ -2444,14 +2448,20 @@ class ProgressiveLoader:
         # the Qt thread here: the double buffer keeps the previous texture on
         # screen and ``_prepare_backdrop`` / ``_start_fetch`` schedule the
         # slabbed backdrop repair on a worker.
-        min_coord, max_coord = self._level_interval(target)
-        if not np.any(max_coord <= min_coord):
-            self._data.set_interval(
-                target,
-                min_coord,
-                max_coord,
-            )
-        layer.refresh(extent=False)
+        scope_fn = getattr(
+            self._data[target],
+            'progressive_transition_scope',
+            contextlib.nullcontext,
+        )
+        with scope_fn(progressive_active):
+            min_coord, max_coord = self._level_interval(target)
+            if not np.any(max_coord <= min_coord):
+                self._data.set_interval(
+                    target,
+                    min_coord,
+                    max_coord,
+                )
+            layer.refresh(extent=False)
         return True
 
     def _release_auto_level(self) -> None:

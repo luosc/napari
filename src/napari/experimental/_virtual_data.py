@@ -25,6 +25,7 @@ lock so background fetch threads and the main thread can safely interleave.
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import logging
 import threading
@@ -225,6 +226,10 @@ class VirtualArrayView:
             out = np.zeros(self.shape, dtype=data.dtype)
         else:
             out = np.full(self.shape, data.fill_value, dtype=data.dtype)
+        if data._in_progressive_transition_refresh > 0:
+            if dtype is not None:
+                out = out.astype(dtype, copy=False)
+            return out
         with data.lock:
             if data._min_coord is not None:
                 src_key: list = []
@@ -312,6 +317,7 @@ class VirtualData:
         self._committed_interval: (
             tuple[tuple[int, ...], tuple[int, ...]] | None
         ) = None
+        self._in_progressive_transition_refresh: int = 0
         self._boundaries = chunk_boundaries(array)
         self._chunk_shape = chunk_shape_for(array)
         # Chunk keys (tuples of (start, stop) pairs) whose data is resident
@@ -322,6 +328,20 @@ class VirtualData:
         # coarser level = upsampled backdrop). Feeds debugging overlays;
         # absent entries mean unknown origin (typically still zeros).
         self.chunk_source: dict[tuple[tuple[int, int], ...], int] = {}
+
+    @contextlib.contextmanager
+    def progressive_transition_scope(self, active: bool = True):
+        """Mark a 3D progressive transition where slice pixels are discarded."""
+        if not active:
+            yield
+            return
+        self._in_progressive_transition_refresh += 1
+        try:
+            yield
+        finally:
+            self._in_progressive_transition_refresh = max(
+                0, self._in_progressive_transition_refresh - 1
+            )
 
     @property
     def size(self) -> int:
@@ -475,7 +495,16 @@ class VirtualData:
             # post-callback state, not pixels from the superseded interval.
             prev_min = self._min_coord
             prev_hyperslice = self.hyperslice
-            if prev_min is not None and prev_hyperslice.size:
+            skip_ram_overlap_copy = (
+                self._in_progressive_transition_refresh > 0
+                and type(self.array) is np.ndarray
+                and not used_backdrop
+            )
+            if (
+                prev_min is not None
+                and prev_hyperslice.size
+                and not skip_ram_overlap_copy
+            ):
                 src_key = []
                 dst_key = []
                 overlaps = True
@@ -499,22 +528,26 @@ class VirtualData:
 
             # Prepare bookkeeping before committing geometry, so a failed
             # allocation cannot leave the published interval inconsistent.
-            next_loaded_chunks = {
-                key
-                for key in self.loaded_chunks
-                if all(
-                    new_min[d] <= start and stop <= new_max[d]
-                    for d, (start, stop) in enumerate(key)
-                )
-            }
-            next_chunk_source = {
-                key: src
-                for key, src in self.chunk_source.items()
-                if all(
-                    new_min[d] <= start and stop <= new_max[d]
-                    for d, (start, stop) in enumerate(key)
-                )
-            }
+            if skip_ram_overlap_copy:
+                next_loaded_chunks = set()
+                next_chunk_source = {}
+            else:
+                next_loaded_chunks = {
+                    key
+                    for key in self.loaded_chunks
+                    if all(
+                        new_min[d] <= start and stop <= new_max[d]
+                        for d, (start, stop) in enumerate(key)
+                    )
+                }
+                next_chunk_source = {
+                    key: src
+                    for key, src in self.chunk_source.items()
+                    if all(
+                        new_min[d] <= start and stop <= new_max[d]
+                        for d, (start, stop) in enumerate(key)
+                    )
+                }
             if backdrop_source is not None and used_backdrop:
                 # debug provenance: chunks not carried over start out
                 # showing the backdrop source's (upsampled) content

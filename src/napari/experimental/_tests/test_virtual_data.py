@@ -368,3 +368,37 @@ def test_multiscale_data_wrapper_accepts_virtual_data(dask_array):
     wrapped = MultiScaleData(msvd._data)
     assert wrapped.shape == (100, 120)
     assert wrapped.dtype == np.uint16
+
+
+def test_progressive_transition_scope_skips_view_copy_and_ram_interval_copy(
+    base_array,
+):
+    """Progressive 3D transition refresh avoids GUI-thread RAM and slice copies."""
+    vdata = VirtualData(base_array)
+    vdata._boundaries = [
+        np.array([0, 32, 64, 100], dtype=np.int64),
+        np.array([0, 40, 80, 120], dtype=np.int64),
+    ]
+    vdata.set_interval((0, 0), (64, 80))
+    vdata.set_offset((slice(0, 64), slice(0, 80)), base_array[:64, :80])
+    vdata.loaded_chunks.add(((32, 64), (40, 80)))
+    assert np.any(vdata.hyperslice)
+
+    with vdata.progressive_transition_scope(True):
+        vdata.set_interval((32, 40), (100, 120))
+        assert not np.any(vdata.hyperslice)
+        assert vdata.loaded_chunks == set()
+        vdata.set_offset(
+            (slice(32, 100), slice(40, 120)),
+            base_array[32:100, 40:120],
+        )
+        assert np.any(vdata.hyperslice)
+        mn, mx = vdata.interval
+        view_arr = np.asarray(vdata[mn[0] : mx[0], mn[1] : mx[1]])
+        assert not np.any(view_arr)
+
+    outside_arr = np.asarray(vdata[mn[0] : mx[0], mn[1] : mx[1]])
+    np.testing.assert_array_equal(outside_arr, base_array[32:100, 40:120])
+
+
+
