@@ -3802,3 +3802,47 @@ def test_2d_level_clamped_to_3d_texture_limit(
 
     loader.close()
     qtbot.wait(100)
+
+
+def test_uint16_3d_tile_extent_uses_two_bytes_per_voxel(
+    qtbot,
+    make_napari_viewer,
+):
+    """uint16 3D textures use 2 bytes/voxel (r16) instead of 4 bytes/voxel."""
+    from napari.layers._scalar_field.scalar_field import (
+        _texture_dtype_itemsize_3d,
+    )
+
+    assert _texture_dtype_itemsize_3d(np.uint8) == 1
+    assert _texture_dtype_itemsize_3d(np.uint16) == 2
+    assert _texture_dtype_itemsize_3d(np.float32) == 4
+
+    budget = 8 * 64 * 64 * 2
+    u16_base = da.zeros((8, 256, 256), chunks=(4, 16, 16), dtype=np.uint16)
+    f32_base = da.zeros((8, 256, 256), chunks=(4, 16, 16), dtype=np.float32)
+    viewer = make_napari_viewer(ndisplay=3)
+    u16_layer = add_progressive_loading_image(
+        [u16_base, u16_base[:, ::2, ::2]],
+        viewer=viewer,
+        tile_max_bytes_3d=budget,
+        interval_max_bytes=budget,
+    )
+    f32_layer = add_progressive_loading_image(
+        [f32_base, f32_base[:, ::2, ::2]],
+        viewer=viewer,
+        tile_max_bytes_3d=budget,
+        interval_max_bytes=budget,
+    )
+    u16_loader = u16_layer.metadata['progressive_loader']
+    f32_loader = f32_layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, u16_loader)
+    _wait_for_idle_loader(qtbot, f32_loader)
+
+    u16_extent = u16_loader._level_tile_extent_3d(0, [0, 1, 2])
+    f32_extent = f32_loader._level_tile_extent_3d(0, [0, 1, 2])
+    assert int(np.prod(u16_extent)) == 8 * 64 * 64
+    assert int(np.prod(u16_extent)) > int(np.prod(f32_extent))
+
+    u16_loader.close()
+    f32_loader.close()
+    qtbot.wait(100)

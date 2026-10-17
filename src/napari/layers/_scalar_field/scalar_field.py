@@ -61,6 +61,21 @@ _logger = logging.getLogger(__name__)
 _TILE_EXTENT_QUANTUM_3D = 32
 
 
+def _texture_dtype_itemsize_3d(dtype) -> int:
+    """Bytes per texel for a 3D scalar texture after Napari/VisPy promotion.
+
+    Napari's ``fix_data_dtype`` and VisPy's ``texture_format='auto'`` upload
+    ``uint8`` as 1-byte ``r8``, ``uint16`` as 2-byte ``r16``, and promote
+    other scalar dtypes to 4-byte ``float32`` (``r32f``).
+    """
+    dt = np.dtype(dtype)
+    if dt == np.uint8:
+        return 1
+    if dt == np.uint16:
+        return 2
+    return 4
+
+
 def _anisotropic_tile_extent_3d(
     shape: np.ndarray,
     max_bytes: int,
@@ -829,7 +844,7 @@ class ScalarFieldBase(Layer, ABC):
         if interval_budget is not None and (
             gl_max_3d is None or np.all(shape_at_level <= gl_max_3d)
         ):
-            tex_itemsize = 1 if self.dtype == np.uint8 else 4
+            tex_itemsize = _texture_dtype_itemsize_3d(self.dtype)
             level_bytes = int(np.prod(shape_at_level)) * tex_itemsize
             if level_bytes <= interval_budget:
                 return corners
@@ -847,8 +862,7 @@ class ScalarFieldBase(Layer, ABC):
         # fit. Axes already smaller than the cap keep their full size.
         tile_bytes = self._tile_max_bytes_3d
         if tile_bytes is not None:
-            # Vispy promotes scalar non-uint8 volume data to float32.
-            itemsize = 1 if self.dtype == np.uint8 else 4
+            itemsize = _texture_dtype_itemsize_3d(self.dtype)
             gl_max = gl_max_3d if gl_max_3d is not None else extent_cap
             if bbox is not None:
                 visible_extent = np.minimum(

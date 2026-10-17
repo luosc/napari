@@ -61,6 +61,9 @@ from napari.experimental._virtual_data import (
     chunk_boundaries,
     chunk_shape_for,
 )
+from napari.layers._scalar_field.scalar_field import (
+    _texture_dtype_itemsize_3d,
+)
 from napari.utils import progress
 
 # Qt imports are deferred so the module can be imported in headless
@@ -1845,8 +1848,9 @@ class ProgressiveLoader:
             np.asarray(vdata.shape, dtype=np.int64),
             displayed,
         )
-        # Vispy promotes scalar non-uint8 volume data to float32 textures.
-        texture_itemsize = 1 if vdata.dtype == np.uint8 else 4
+        # Vispy uploads uint8 as r8 (1 byte), uint16 as r16 (2 bytes),
+        # and other scalar volume types as float32 (4 bytes).
+        texture_itemsize = _texture_dtype_itemsize_3d(vdata.dtype)
         return _anisotropic_tile_extent(
             shape,
             self._tile_max_bytes_3d,
@@ -2850,8 +2854,9 @@ class ProgressiveLoader:
             return
         if len(displayed) != 3:
             return
-        # napari uploads non-uint8 data as float32
-        tex_itemsize = 1 if self._data.dtype == np.uint8 else 4
+        # VisPy uploads uint8 as r8 (1 byte), uint16 as r16 (2 bytes),
+        # and other scalar volume types as float32 (4 bytes).
+        tex_itemsize = _texture_dtype_itemsize_3d(self._data.dtype)
         crop_bytes = int(np.prod(span, dtype=np.int64)) * tex_itemsize
         # allowance: levels within the interval budget legitimately
         # render whole (the tiling's own shortcut), and quantized tiles
