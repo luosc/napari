@@ -2513,7 +2513,12 @@ class ProgressiveLoader:
         if self._closed:
             return
         now = time.monotonic()
-        self._level_switch_quiet_until = now + self._level_switch_quiet_s
+        if getattr(event, 'type', None) not in (
+            'center',
+            'angles',
+            'mouse_press',
+        ):
+            self._level_switch_quiet_until = now + self._level_switch_quiet_s
         if (
             self._auto_level_3d
             and not self._user_locked

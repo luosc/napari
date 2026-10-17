@@ -3846,3 +3846,30 @@ def test_uint16_3d_tile_extent_uses_two_bytes_per_voxel(
     u16_loader.close()
     f32_loader.close()
     qtbot.wait(100)
+
+
+def test_camera_pan_and_rotate_events_do_not_extend_level_switch_quiet_window(
+    qtbot,
+    make_napari_viewer,
+    multiscale_3d_arrays,
+):
+    """Same-level camera drag events use debounce without the 500ms zoom delay."""
+    from types import SimpleNamespace
+
+    viewer = make_napari_viewer(ndisplay=3)
+    layer = add_progressive_loading_image(multiscale_3d_arrays, viewer=viewer)
+    loader = layer.metadata['progressive_loader']
+    _wait_for_idle_loader(qtbot, loader)
+    loader._level_switch_quiet_until = 0.0
+
+    for event_type in ('mouse_press', 'center', 'angles'):
+        loader._on_interaction(SimpleNamespace(type=event_type))
+        assert loader._level_switch_quiet_until == 0.0
+
+    loader._on_interaction(SimpleNamespace(type='zoom'))
+    assert loader._level_switch_quiet_until > 0.0
+
+    loader._debounce_timer.stop()
+    loader.close()
+    qtbot.wait(100)
+
