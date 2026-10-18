@@ -276,7 +276,10 @@ class VirtualData:
     It reports the wrapped array's full ``shape``/``dtype`` but only stores
     the data within the current *interval* (set via :meth:`set_interval`) in
     an in-memory numpy array called the *hyperslice*. The interval is always
-    aligned outward to chunk boundaries of the wrapped array.
+    aligned outward to logical chunk boundaries, normally those of the wrapped
+    array. ``synchronize_axis`` groups its entire extent into one logical chunk;
+    ``chunk_max_bytes`` bounds these columns by subdividing other axes. Source
+    pixels and the source array's own chunk layout remain unchanged.
 
     Indexing uses the wrapped array's (absolute) coordinates and returns a
     lazy :class:`VirtualArrayView`; reads outside the interval materialize
@@ -296,7 +299,10 @@ class VirtualData:
 
     """
 
-    def __init__(self, array, scale_level: int = 0, fill_value=0):
+    def __init__(
+        self, array, scale_level: int = 0, fill_value=0, *,
+        synchronize_axis: int | None = None, chunk_max_bytes: int | None = None,
+    ):
         self.array = array
         self.dtype = np.dtype(array.dtype)
         self.shape = tuple(int(s) for s in array.shape)
@@ -320,6 +326,26 @@ class VirtualData:
         self._in_progressive_transition_refresh: int = 0
         self._boundaries = chunk_boundaries(array)
         self._chunk_shape = chunk_shape_for(array)
+        if synchronize_axis is not None:
+            axis = int(synchronize_axis) % self.ndim
+            chunks = list(self._chunk_shape)
+            chunks[axis] = self.shape[axis]
+            self._boundaries[axis] = np.array([0, self.shape[axis]], dtype=np.int64)
+            # A logical fetch commits a whole depth column. Subdivide its
+            # lateral footprint when needed, never its depth or source data.
+            if chunk_max_bytes is not None:
+                limit = max(int(chunk_max_bytes) // self.dtype.itemsize, 1)
+                while int(np.prod(chunks, dtype=np.int64)) > limit:
+                    candidates = [d for d in range(self.ndim) if d != axis and chunks[d] > 1]
+                    if not candidates:
+                        raise ValueError('one full-depth column exceeds the chunk byte budget')
+                    dim = max(candidates, key=lambda d: chunks[d])
+                    chunks[dim] = max(chunks[dim] // 2, 1)
+                    self._boundaries[dim] = np.append(
+                        np.arange(0, self.shape[dim], chunks[dim], dtype=np.int64),
+                        self.shape[dim],
+                    )
+            self._chunk_shape = tuple(chunks)
         # Chunk keys (tuples of (start, stop) pairs) whose data is resident
         # in the hyperslice. Maintained by the progressive loader.
         self.loaded_chunks: set[tuple[tuple[int, int], ...]] = set()
@@ -632,12 +658,18 @@ class MultiScaleVirtualData:
 
     """
 
-    def __init__(self, arrays: Sequence, fill_value=0):
+    def __init__(
+        self, arrays: Sequence, fill_value=0, *,
+        synchronize_axis: int | None = None, chunk_max_bytes: int | None = None,
+    ):
         if len(arrays) == 0:
             raise ValueError('arrays must be a non-empty sequence')
         self.arrays = list(arrays)
         self._data = [
-            VirtualData(array, scale_level=level, fill_value=fill_value)
+            VirtualData(
+                array, scale_level=level, fill_value=fill_value,
+                synchronize_axis=synchronize_axis, chunk_max_bytes=chunk_max_bytes,
+            )
             for level, array in enumerate(self.arrays)
         ]
         highest_res = self._data[0]

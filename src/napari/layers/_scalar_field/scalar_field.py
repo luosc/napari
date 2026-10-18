@@ -163,6 +163,25 @@ def _viewport_tile_extent_3d(
     return best
 
 
+def _full_depth_tile_extent_3d(
+    shape, visible_extent, margin, max_bytes, itemsize, gl_max, depth_axis,
+) -> np.ndarray:
+    """Fit lateral coverage into the budget while retaining every Z plane."""
+    shape = np.asarray(shape, dtype=np.int64)
+    depth = int(shape[depth_axis])
+    if gl_max is not None and depth > gl_max:
+        raise ValueError('full Z extent exceeds the 3D texture limit; select a coarser Z level')
+    if depth * itemsize > max_bytes:
+        raise ValueError('full Z extent exceeds the texture byte budget')
+    lateral = [axis for axis in range(3) if axis != depth_axis]
+    result = shape.copy()
+    result[lateral] = _viewport_tile_extent_3d(
+        shape[lateral], np.asarray(visible_extent)[lateral], margin,
+        max_bytes // depth, itemsize, gl_max,
+    )
+    return result
+
+
 def _make_level_materializer(
     data: MultiScaleData,
 ) -> Callable[[int], np.ndarray]:
@@ -861,10 +880,21 @@ class ScalarFieldBase(Layer, ABC):
         # tile can reject a wide footprint even though its aggregate bytes
         # fit. Axes already smaller than the cap keep their full size.
         tile_bytes = self._tile_max_bytes_3d
+        depth_axis = getattr(self, '_progressive_full_depth_axis', None)
+        depth_index = displayed_axes.index(depth_axis) if depth_axis in displayed_axes else None
         if tile_bytes is not None:
             itemsize = _texture_dtype_itemsize_3d(self.dtype)
             gl_max = gl_max_3d if gl_max_3d is not None else extent_cap
-            if bbox is not None:
+            if depth_index is not None and len(displayed_axes) == 3:
+                visible_extent = shape_at_level if bbox is None else np.maximum(
+                    np.ceil(bbox[1] - bbox[0]), 1,
+                )
+                tile_extent = _full_depth_tile_extent_3d(
+                    shape_at_level, visible_extent,
+                    getattr(self, '_tile_margin_3d', 1.0), tile_bytes,
+                    itemsize, gl_max, depth_index,
+                )
+            elif bbox is not None:
                 visible_extent = np.minimum(
                     np.maximum(np.ceil(bbox[1] - bbox[0]), 1),
                     shape_at_level,
@@ -892,10 +922,11 @@ class ScalarFieldBase(Layer, ABC):
             center = shape_at_level / 2
         quantum = _TILE_EXTENT_QUANTUM_3D
         tile_extent = np.asarray(tile_extent, dtype=np.int64)
-        tile_extent = np.minimum(
-            -(-tile_extent // quantum) * quantum,
-            shape_at_level,
-        )
+        if depth_index is None:
+            tile_extent = np.minimum(
+                -(-tile_extent // quantum) * quantum,
+                shape_at_level,
+            )
         center = np.clip(center, 0, shape_at_level - 1)
         if np.all(tile_extent >= shape_at_level):
             return corners

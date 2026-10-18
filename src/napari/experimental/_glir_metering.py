@@ -19,7 +19,9 @@ GLIR ordering semantics are preserved per object: once a command for a
 texture is deferred, every later command for that same texture id is
 deferred behind it. ``SIZE`` (re-specification) and ``DELETE`` commands
 cancel any earlier carried uploads for their id, mirroring vispy's own
-queue filtering.
+queue filtering. Cross-object ``UPLOAD_BARRIER`` commands additionally hold
+residency-mask uploads behind the volume DATA they expose. The meter consumes
+these barriers; the underlying GLIR parser never sees them.
 
 The patch is installed lazily by progressive loading
 (:func:`napari.experimental.add_progressive_loading_image`); vanilla
@@ -385,6 +387,14 @@ def _metered_parse(parser, commands, state, force_defer=False):
     for command in commands:
         cmd = command[0]
         id_ = command[1] if len(command) > 1 else None
+        if cmd == 'UPLOAD_BARRIER':
+            # A residency mask must not overtake the volume DATA it exposes.
+            # Keep DRAW commands flowing: only this dependent object's later
+            # uploads wait for the producer's preceding slabs to finish.
+            if id_ in deferred_ids or command[2] in deferred_ids:
+                deferred_ids.add(id_)
+                leftover.append(command)
+            continue
         if id_ in deferred_ids and cmd in _OBJECT_COMMANDS:
             leftover.append(command)
             continue

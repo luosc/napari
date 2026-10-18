@@ -931,11 +931,16 @@ class ProgressiveLoader:
         interaction_hold: bool = True,
         interactive_step_rate: float = 4.0,
         coarse_first: bool = True,
+        synchronize_z: bool = True,
     ):
         self._viewer = viewer
         self._layer = layer
         self._data = data
         self._coarse_first = bool(coarse_first)
+        self._synchronize_z = bool(synchronize_z)
+        layer._progressive_full_depth_axis = (
+            layer.ndim - 3 if synchronize_z and layer.ndim >= 3 else None
+        )
         # (level, chunk queue) fetch stages of the active pass, coarse
         # to fine, the target level last; _stage_index is the running one
         self._stages: list[tuple[int, list]] = []
@@ -1607,14 +1612,28 @@ class ProgressiveLoader:
         and the GL maximum texture size."""
         min_coord = np.array(min_coord, dtype=np.int64)
         max_coord = np.array(max_coord, dtype=np.int64)
+        displayed = self._layer._slice_input.displayed
+        depth_axis = getattr(self._layer, '_progressive_full_depth_axis', None)
+        if len(displayed) != 3 or depth_axis not in displayed:
+            depth_axis = None
+        if depth_axis is not None:
+            # Async slicing can temporarily leave one-plane corner_pixels.
+            # Intervals (including ladder stages) must still cover full Z.
+            min_coord[depth_axis] = 0
+            max_coord[depth_axis] = vdata.shape[depth_axis]
         requested_min, requested_max = min_coord.copy(), max_coord.copy()
         itemsize = vdata.dtype.itemsize
         extent = np.maximum(max_coord - min_coord, 1)
 
-        gl_max = self._gl_max_texture_size_2d
+        gl_max = (
+            self._gl_max_texture_size_3d
+            if len(displayed) == 3 else self._gl_max_texture_size_2d
+        )
         if gl_max is not None:
             for d in range(len(extent)):
                 if extent[d] > gl_max:
+                    if d == depth_axis:
+                        raise ValueError('full Z extent exceeds GL texture limit')
                     center = (min_coord[d] + max_coord[d]) // 2
                     half = gl_max // 2
                     min_coord[d] = max(center - half, 0)
@@ -1627,14 +1646,17 @@ class ProgressiveLoader:
         max_elements = self._interval_max_bytes // itemsize
         clamped = False
         while np.prod(extent, dtype=np.int64) > max_elements:
-            widest = int(np.argmax(extent))
+            candidates = [
+                d for d in range(len(extent))
+                if d != depth_axis and extent[d] > 1
+            ]
+            if not candidates:
+                raise ValueError('full Z extent exceeds interval memory budget')
+            widest = max(candidates, key=lambda d: extent[d])
             center = (min_coord[widest] + max_coord[widest]) // 2
-            half = max(extent[widest] // 4, 1)
-            min_coord[widest] = max(center - half, min_coord[widest])
-            max_coord[widest] = min(center + half, max_coord[widest])
-            new_extent = max(max_coord[widest] - min_coord[widest], 1)
-            if new_extent == extent[widest]:  # pragma: no cover - safety
-                break
+            new_extent = max(int(extent[widest]) // 2, 1)
+            min_coord[widest] = max(center - new_extent // 2, min_coord[widest])
+            max_coord[widest] = min_coord[widest] + new_extent
             extent[widest] = new_extent
             clamped = True
         if clamped:
@@ -1759,12 +1781,15 @@ class ProgressiveLoader:
                 np.asarray(vdata.shape, dtype=np.int64),
                 displayed,
             )
-            corners = layer._corners_for_locked_level(
-                level,
-                displayed,
-                bbox,
-                layer._view_direction_data(displayed),
-            )
+            try:
+                corners = layer._corners_for_locked_level(
+                    level, displayed, bbox, layer._view_direction_data(displayed),
+                )
+            except ValueError:
+                if getattr(layer, '_progressive_full_depth_axis', None) is None:
+                    raise
+                rejected.append({'level': int(level), 'reason': 'full_depth_exceeds_texture_budget'})
+                continue
             extent = corners[1, displayed] - corners[0, displayed] + 1
             if bbox is not None:
                 downsample = np.take(
@@ -1882,6 +1907,11 @@ class ProgressiveLoader:
                     np.asarray(self._data[level].chunk_shape), displayed
                 )
             ),
+            'synchronize_axis': (
+                displayed.index(self._layer._progressive_full_depth_axis)
+                if getattr(self._layer, '_progressive_full_depth_axis', None) in displayed
+                else None
+            ),
         }
 
     def _install_layer_bbox_provider_3d(self) -> None:
@@ -1973,7 +2003,12 @@ class ProgressiveLoader:
                 )
             except Exception:  # noqa: BLE001
                 pass
-        return np.stack([center - half_extent, center + half_extent])
+        bbox = np.stack([center - half_extent, center + half_extent])
+        depth_axis = getattr(self._layer, '_progressive_full_depth_axis', None)
+        if depth_axis in displayed_axes:
+            depth_index = list(displayed_axes).index(depth_axis)
+            bbox[:, depth_index] = (0, self._data[0].shape[depth_axis])
+        return bbox
 
     def _level_switch_owner(self):
         """Return the live loader holding this viewer's texture gate."""
@@ -4645,6 +4680,7 @@ def _attach_progressive_loader(
     interaction_hold,
     interactive_step_rate,
     coarse_first,
+    synchronize_z=True,
     debug_overlay=None,
 ) -> ProgressiveLoader:
     """Wire a constructed multiscale layer to a :class:`ProgressiveLoader`.
@@ -4659,6 +4695,9 @@ def _attach_progressive_loader(
     tile_bytes = min(interval_max_bytes, tile_max_bytes_3d)
     layer._max_tile_extent_3d = _tile_extent_3d_for(data.dtype, tile_bytes)
     layer._tile_max_bytes_3d = tile_bytes
+    layer._progressive_full_depth_axis = (
+        layer.ndim - 3 if synchronize_z and layer.ndim >= 3 else None
+    )
     viewer.layers.append(layer)
     # Slice off the main thread: refreshes materialize the visible tile
     # (np.asarray over up to hundreds of MB), which would otherwise block
@@ -4701,6 +4740,7 @@ def _attach_progressive_loader(
         interaction_hold=interaction_hold,
         interactive_step_rate=interactive_step_rate,
         coarse_first=coarse_first,
+        synchronize_z=synchronize_z,
     )
     loader._slicing_restore = slicing_restore
     layer.metadata['progressive_loader'] = loader
@@ -4771,6 +4811,7 @@ def add_progressive_loading_image(
     interactive_step_rate: float = 4.0,
     coarse_first: bool = True,
     debug_overlay: bool | None = None,
+    synchronize_z: bool = True,
     **layer_kwargs,
 ):
     """Add a progressively loading multiscale image to a viewer.
@@ -4830,6 +4871,10 @@ def add_progressive_loading_image(
         Show chunk wireframes and a resolution HUD (see
         :meth:`ProgressiveLoader.enable_debug_overlay`). Defaults to
         the ``NAPARI_PROGRESSIVE_DEBUG`` environment variable.
+    synchronize_z : bool
+        In 3D, preserve the full Z extent (the third-last spatial axis)
+        and publish complete depth columns. XY fetch footprints are bounded
+        by the existing byte budgets. False restores independent Z chunks.
     **layer_kwargs
         Additional keyword arguments passed to ``viewer.add_image``.
 
@@ -4843,7 +4888,15 @@ def add_progressive_loading_image(
     viewer, tile_max_bytes_3d = _resolve_viewer_and_tile_cap(
         viewer, tile_max_bytes_3d
     )
-    data = MultiScaleVirtualData(img)
+    rgb = layer_kwargs.get('rgb')
+    if rgb is None:
+        rgb = img[0].ndim > 2 and img[0].shape[-1] in (3, 4)
+    depth_axis = -4 if rgb else -3
+    column_chunks = synchronize_z and viewer.dims.ndisplay == 3 and img[0].ndim >= abs(depth_axis)
+    data = MultiScaleVirtualData(
+        img, synchronize_axis=depth_axis if column_chunks else None,
+        chunk_max_bytes=min(DEFAULT_PACKED_BATCH_MAX_BYTES, interval_max_bytes, tile_max_bytes_3d),
+    )
     _normalize_scale_for_float32(data, layer_kwargs, 'image')
 
     if contrast_limits is None:
@@ -4875,6 +4928,7 @@ def add_progressive_loading_image(
         interactive_step_rate=interactive_step_rate,
         coarse_first=coarse_first,
         debug_overlay=debug_overlay,
+        synchronize_z=synchronize_z,
     )
     return layer
 
@@ -4892,6 +4946,7 @@ def add_progressive_loading_labels(
     interactive_step_rate: float = 4.0,
     coarse_first: bool = True,
     debug_overlay: bool | None = None,
+    synchronize_z: bool = True,
     **layer_kwargs,
 ):
     """Add a progressively loading multiscale labels layer to a viewer.
@@ -4932,6 +4987,9 @@ def add_progressive_loading_labels(
     debug_overlay : bool, optional
         Show chunk wireframes and a resolution HUD. Defaults to the
         ``NAPARI_PROGRESSIVE_DEBUG`` environment variable.
+    synchronize_z : bool
+        Preserve full Z and reveal only complete depth columns in 3D,
+        as for :func:`add_progressive_loading_image`. Defaults to True.
     **layer_kwargs
         Additional keyword arguments passed to the ``Labels`` constructor.
 
@@ -4944,7 +5002,11 @@ def add_progressive_loading_labels(
     viewer, tile_max_bytes_3d = _resolve_viewer_and_tile_cap(
         viewer, tile_max_bytes_3d
     )
-    data = MultiScaleVirtualData(labels)
+    column_chunks = synchronize_z and viewer.dims.ndisplay == 3 and labels[0].ndim >= 3
+    data = MultiScaleVirtualData(
+        labels, synchronize_axis=-3 if column_chunks else None,
+        chunk_max_bytes=min(DEFAULT_PACKED_BATCH_MAX_BYTES, interval_max_bytes, tile_max_bytes_3d),
+    )
     _normalize_scale_for_float32(data, layer_kwargs, 'label')
 
     from napari.layers import Labels
@@ -4968,5 +5030,6 @@ def add_progressive_loading_labels(
         interactive_step_rate=interactive_step_rate,
         coarse_first=coarse_first,
         debug_overlay=debug_overlay,
+        synchronize_z=synchronize_z,
     )
     return layer

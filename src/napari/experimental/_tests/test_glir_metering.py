@@ -684,3 +684,25 @@ def test_command_before_create_carried_until_create(monkeypatch):
         assert ('SIZE', 9, 1024) in parser.executed
     finally:
         gm.uninstall()
+
+
+def test_residency_mask_waits_for_all_preceding_volume_slabs(parser):
+    """A tiny mask fits the remaining budget but must not reveal half a column."""
+    parser.add_texture3d(41)
+    parser.add_texture3d(42)
+    state = make_state(budget=10, slab=8)
+    commands = [
+        ('DATA', 41, (0, 0, 0), np.ones((4, 2, 2), np.uint8)),
+        ('UPLOAD_BARRIER', 42, 41),
+        ('DATA', 42, (0, 0, 0), np.ones((1, 1, 1), np.uint8)),
+        ('DRAW', 7, 'triangles', None, 1),
+    ]
+    leftover = gm._metered_parse(parser, commands, state)
+    assert any(c[0] == 'DRAW' for c in parser.executed)
+    assert not any(c[0] == 'DATA' and c[1] == 42 for c in parser.executed)
+    assert state.budget_left == 2
+    state.reset_budget()
+    assert gm._metered_parse(parser, leftover, state) == []
+    data_ids = [c[1] for c in parser.executed if c[0] == 'DATA']
+    assert data_ids == [41, 41, 42]
+    assert not any(c[0] == 'UPLOAD_BARRIER' for c in parser.executed)

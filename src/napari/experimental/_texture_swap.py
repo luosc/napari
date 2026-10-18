@@ -619,6 +619,7 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
             'mask_origin': tuple(int(v) for v in mask_origin),
             'mask_shape': tuple(int(v) for v in mask_shape),
             'seeded_full': False,
+            'staged_chunks': np.zeros_like(self._residency_cpu),
         }
         self._progressive_pending = None
         self._progressive_ready = False
@@ -640,7 +641,8 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         self._back.check_data_format(vol)
         self._back.scale_and_set_data(vol)
         self._residency_cpu.fill(255)
-        self._residency_texture.set_data(self._residency_cpu)
+        transition['staged_chunks'].fill(255)
+        self._upload_residency(self._residency_cpu)
         transition['seeded_full'] = True
         return True
 
@@ -760,7 +762,7 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         return True
 
     def mark_chunks_resident(self, chunk_keys) -> bool:
-        """Publish fetched chunks in the residency mask after their DATA."""
+        """Publish DATA only after every chunk along a synchronized axis is staged."""
         transition = self._progressive_transition
         residency = self._residency_cpu
         texture = self._residency_texture
@@ -769,6 +771,10 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
         target = transition['target']
         chunk_shape = np.asarray(target['chunk_shape'], dtype=np.int64)
         mask_origin = np.asarray(transition['mask_origin'], dtype=np.int64)
+        synchronize_axis = target.get('synchronize_axis')
+        staged = transition.get('staged_chunks')
+        if staged is None:
+            staged = transition['staged_chunks'] = residency.copy()
         changed = []
         for key in chunk_keys:
             if len(key) != 3:
@@ -779,23 +785,42 @@ class DoubleBufferedVolumeTexture(_DoubleBufferedTexture):
             if np.any(index < 0) or np.any(index >= residency.shape):
                 continue
             index_tuple = tuple(int(v) for v in index)
-            if residency[index_tuple] == 0:
-                residency[index_tuple] = 255
+            if staged[index_tuple] == 0:
+                staged[index_tuple] = 255
                 changed.append(index)
         if not changed:
             return False
-        self._progressive_resident_chunks += len(changed)
-        changed_arr = np.asarray(changed, dtype=np.int64)
+        ready = staged != 0
+        if synchronize_axis is not None:
+            ready = np.broadcast_to(
+                np.all(ready, axis=int(synchronize_axis), keepdims=True),
+                residency.shape,
+            )
+        changed_arr = np.argwhere(ready & (residency == 0))
+        if not len(changed_arr):
+            return False
+        residency[ready] = 255
+        self._progressive_resident_chunks += len(changed_arr)
         low = changed_arr.min(axis=0)
         high = changed_arr.max(axis=0) + 1
         region = tuple(slice(int(lo), int(hi)) for lo, hi in zip(low, high))
-        texture.set_data(
+        self._upload_residency(
             np.ascontiguousarray(residency[region]),
             offset=tuple(int(v) for v in low),
         )
         with contextlib.suppress(RuntimeError):
             self._node.update()
         return True
+
+    def _upload_residency(self, data, offset=None) -> None:
+        """Keep visibility updates behind their volume uploads across frames."""
+        texture = self._residency_texture
+        texture.glir.associate(self._back.glir)
+        texture.glir.command('UPLOAD_BARRIER', texture.id, self._back.id)
+        if offset is None:
+            texture.set_data(data)
+        else:
+            texture.set_data(data, offset=offset)
 
     def finish_progressive_reshape(self) -> None:
         """Request fallback retirement after all target chunks are uploaded."""
